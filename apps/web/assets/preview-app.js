@@ -6,6 +6,7 @@
   const CONV_KEY = 'wa_preview_conversations_v2';
   const ACTIVE_KEY = 'wa_preview_active_v2';
   const PROJECT_KEY = 'wa_preview_projects_v1';
+  const SESSION_MODES_KEY = 'wa_preview_session_modes_v1';
   const now = () => Date.now();
   const loadJSON = (key, fallback) => {
     try { const value = JSON.parse(localStorage.getItem(key)); return value ?? fallback; }
@@ -15,6 +16,7 @@
     token: localStorage.getItem(TOKEN_KEY),
     user: loadJSON('user', { display_name: '游客', email: '' }),
     avatarColor: localStorage.getItem('profile_avatar_color') || '#d65c2d',
+    sessionModes: loadJSON(SESSION_MODES_KEY, {}),
     attachments: { chat: [], work: [] },
     conversations: loadJSON(CONV_KEY, []),
     active: loadJSON(ACTIVE_KEY, { chat: null, work: null }),
@@ -696,7 +698,7 @@
       row.appendChild(menu);
       ui.projectList.appendChild(row);
       const conversations = state.conversations
-        .filter(conv => conv.mode === 'work' && conv.projectId === project.id && (conv.messages.length > 0 || conv.id === state.active.work))
+        .filter(conv => conv.mode === 'work' && conv.projectId === project.id && (conv.messages.length > 0 || (conv.serverMessageCount || 0) > 0 || conv.id === state.active.work))
         .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
       const tree = document.createElement('div');
       tree.className = 'project-conversations';
@@ -861,7 +863,7 @@
     if (!list) return;
     list.innerHTML = '';
     const items = state.conversations
-      .filter(item => item.mode === mode && (mode === 'chat' || !item.projectId) && (item.messages.length > 0 || item.id === state.active[mode]))
+      .filter(item => item.mode === mode && (mode === 'chat' || !item.projectId) && (item.messages.length > 0 || (item.serverMessageCount || 0) > 0 || item.id === state.active[mode]))
       .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
     if (!items.length) {
       const empty = document.createElement('div');
@@ -951,7 +953,67 @@
     renderProjects();
     renderWorkspace();
   }
-  async function createServerSession(projectId = null, title = '') {
+  async function loadConversationMessages(conv) {
+    if (!conv || !conv.sessionId || conv.messagesLoaded) return conv;
+    if (conv.messages && conv.messages.length) { conv.messagesLoaded = true; return conv; }
+    try {
+      const res = await fetch(API + '/sessions/' + conv.sessionId + '/messages', {
+        headers: { Authorization: 'Bearer ' + state.token }
+      });
+      if (res.ok) {
+        const rows = await res.json();
+        conv.messages = rows.map(item => ({
+          role: item.role,
+          content: item.content,
+          time: Date.parse(item.created_at) || now()
+        }));
+        conv.serverMessageCount = conv.messages.length;
+        conv.messagesLoaded = true;
+        saveState();
+      } else if (res.status === 404) {
+        conv.serverMessageCount = 0;
+        conv.messagesLoaded = true;
+      }
+    } catch (error) {
+      console.error(error);
+    }
+    return conv;
+  }
+  async function loadSessionsFromServer() {
+    await ensureToken();
+    const res = await fetch(API + '/sessions/', { headers: { Authorization: 'Bearer ' + state.token } });
+    if (res.status === 401) { await ensureToken(true); return loadSessionsFromServer(); }
+    if (!res.ok) return;
+    const rows = await res.json();
+    const byId = new Map(state.conversations.map(conv => [conv.id, conv]));
+    rows.forEach(row => {
+      const existing = byId.get(row.id);
+      const inferredMode = existing?.mode || (row.project_id ? 'work' : (state.sessionModes[row.id] || 'chat'));
+      if (existing) {
+        existing.sessionId = row.id;
+        existing.projectId = row.project_id || null;
+        existing.title = row.title || existing.title || '未命名对话';
+        existing.createdAt = Date.parse(row.created_at) || existing.createdAt;
+        existing.updatedAt = Date.parse(row.updated_at) || existing.updatedAt;
+        existing.serverMessageCount = row.message_count || 0;
+        if (existing.messages && existing.messages.length) existing.messagesLoaded = true;
+      } else {
+        state.conversations.push({
+          id: row.id, sessionId: row.id, mode: inferredMode,
+          projectId: row.project_id || null, title: row.title || '未命名对话',
+          pinned: false, createdAt: Date.parse(row.created_at) || now(),
+          updatedAt: Date.parse(row.updated_at) || now(), messages: [],
+          messagesLoaded: false, serverMessageCount: row.message_count || 0
+        });
+        state.sessionModes[row.id] = inferredMode;
+      }
+    });
+    localStorage.setItem(SESSION_MODES_KEY, JSON.stringify(state.sessionModes));
+    saveState();
+    renderHistory(state.currentView === 'work' ? 'work' : 'chat');
+    renderProjects();
+  }
+    async function createServerSession(projectId = null, title = '') {
     await ensureToken();
     const params = new URLSearchParams();
     if (projectId) params.set('project_id', projectId);
@@ -972,6 +1034,8 @@
     conv.id = sessionId;
     conv.sessionId = sessionId;
     ['chat', 'work'].forEach(mode => { if (state.active[mode] === oldId) state.active[mode] = sessionId; });
+    state.sessionModes[sessionId] = conv.mode;
+    localStorage.setItem(SESSION_MODES_KEY, JSON.stringify(state.sessionModes));
     saveState();
     return sessionId;
   }
@@ -1028,6 +1092,14 @@
       state.secondaryMode = name;
       renderHistory(name);
       renderMode(name);
+      const active = activeConversation(name);
+      if (active && active.sessionId && !active.messagesLoaded && (active.serverMessageCount || 0) > 0) {
+        loadConversationMessages(active).then(() => {
+          renderMode(name);
+          renderHistory(name);
+          renderProjects();
+        });
+      }
       setPrimaryCollapsed(true);
       setSecondaryOpen(true);
     } else {
@@ -1255,8 +1327,8 @@
         headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      if (res.status === 401) {
-        await ensureToken(true);
+      if (res.status === 401 || res.status === 404) {
+        if (res.status === 401) await ensureToken(true);
         const newSession = await createServerSession(conv.projectId || null, conv.title || '');
         const oldId = conv.id;
         conv.id = newSession;
@@ -1448,6 +1520,7 @@
     localStorage.setItem('user', JSON.stringify({ id: data.user_id, display_name: data.display_name }));
     await loadUserProfile();
     await loadProjectsFromServer();
+    await loadSessionsFromServer();
     show('chat');
   }
   $$('#authTabs button').forEach(btn => btn.addEventListener('click', () => setAuthMode(btn.dataset.authMode)));
@@ -1483,6 +1556,7 @@
       await ensureToken(true);
       await loadUserProfile();
       await loadProjectsFromServer();
+      await loadSessionsFromServer();
       show('chat');
     } catch (error) {
       loginError.textContent = '游客登录失败，请稍后重试';
@@ -1561,7 +1635,7 @@
   });
   setPrimaryCollapsed(true);
   if (state.token) {
-    try { await loadUserProfile(); await loadProjectsFromServer(); } catch (error) { console.error(error); }
+    try { await loadUserProfile(); await loadProjectsFromServer(); await loadSessionsFromServer(); } catch (error) { console.error(error); }
     show('chat');
   } else {
     updateProfileUI();
