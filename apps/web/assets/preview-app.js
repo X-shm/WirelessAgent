@@ -12,8 +12,19 @@
     try { const value = JSON.parse(localStorage.getItem(key)); return value ?? fallback; }
     catch (_) { return fallback; }
   };
+  function readToken() { return localStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(TOKEN_KEY); }
+  function saveToken(token, persistent) {
+    if (persistent) { localStorage.setItem(TOKEN_KEY, token); sessionStorage.removeItem(TOKEN_KEY); }
+    else { sessionStorage.setItem(TOKEN_KEY, token); localStorage.removeItem(TOKEN_KEY); }
+  }
+  function clearToken() { localStorage.removeItem(TOKEN_KEY); sessionStorage.removeItem(TOKEN_KEY); }
+  function saveUserRecord(user) {
+    const target = state.isGuest ? sessionStorage : localStorage;
+    target.setItem('user', JSON.stringify(user));
+  }
   const state = {
-    token: localStorage.getItem(TOKEN_KEY),
+    token: readToken(),
+    isGuest: !localStorage.getItem(TOKEN_KEY) && !!sessionStorage.getItem(TOKEN_KEY),
     user: loadJSON('user', { display_name: '游客', email: '' }),
     avatarColor: localStorage.getItem('profile_avatar_color') || '#d65c2d',
     sessionModes: loadJSON(SESSION_MODES_KEY, {}),
@@ -294,36 +305,78 @@
       list.innerHTML = '<div class="workspace-empty">资料库加载失败，请稍后重试</div>';
     }
   }
+  function uploadWithProgress(url, form, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', url);
+      xhr.setRequestHeader('Authorization', 'Bearer ' + state.token);
+      xhr.upload.onprogress = event => { if (event.lengthComputable && onProgress) onProgress(Math.round((event.loaded / event.total) * 100)); };
+      xhr.onload = () => {
+        try { resolve({ status: xhr.status, data: JSON.parse(xhr.responseText || '{}') }); }
+        catch (_) { resolve({ status: xhr.status, data: {} }); }
+      };
+      xhr.onerror = () => reject(new Error('上传失败'));
+      xhr.send(form);
+    });
+  }
+  function downloadWithProgress(url, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', url);
+      xhr.setRequestHeader('Authorization', 'Bearer ' + state.token);
+      xhr.responseType = 'blob';
+      xhr.onprogress = event => { if (event.lengthComputable && onProgress) onProgress(Math.round((event.loaded / event.total) * 100)); };
+      xhr.onload = () => { if (xhr.status >= 200 && xhr.status < 300) resolve({ blob: xhr.response, contentType: xhr.getResponseHeader('Content-Type') || '' }); else reject(new Error('请求失败')); };
+      xhr.onerror = () => reject(new Error('网络错误'));
+      xhr.send();
+    });
+  }
   async function openFilePreview(file, source = 'library') {
     try {
       await ensureToken();
       const base = source === 'library' ? '/library/files/' : '/files/';
-      const res = await fetch(API + base + file.id + '/content', { headers: { Authorization: 'Bearer ' + state.token } });
-      if (!res.ok) throw new Error('预览失败');
-      const blob = await res.blob();
-      const contentType = res.headers.get('Content-Type') || blob.type || '';
-      const url = URL.createObjectURL(blob);
+      const url = API + base + file.id + '/content';
       const backdrop = document.createElement('div');
       backdrop.className = 'modal-backdrop open';
       const modal = document.createElement('div');
       modal.className = 'modal';
       const head = document.createElement('div');
       head.className = 'modal-head';
-      head.innerHTML = '<div><div class="settings-title">' + escapeHtml(file.filename || file.name) + '</div><p>文件预览</p></div>';
+      head.innerHTML = '<div><div class="settings-title">' + escapeHtml(file.filename || file.name) + '</div><p class="file-preview-status">文件预览 · 加载中 0%</p></div>';
       const close = document.createElement('button');
       close.className = 'close-btn';
       close.textContent = '×';
       head.appendChild(close);
       const body = document.createElement('div');
       body.className = 'file-preview-body';
+      body.innerHTML = '<div class="workspace-empty">正在加载文件…</div>';
+      const actions = document.createElement('div');
+      actions.className = 'file-preview-actions';
+      const download = document.createElement('button');
+      download.className = 'primary-btn';
+      download.textContent = '下载文件';
+      actions.appendChild(download);
+      modal.appendChild(head);
+      modal.appendChild(body);
+      modal.appendChild(actions);
+      backdrop.appendChild(modal);
+      document.body.appendChild(backdrop);
+      const status = modal.querySelector('.file-preview-status');
+      const result = await downloadWithProgress(url, pct => {
+        if (status) status.textContent = '文件预览 · 加载中 ' + pct + '%';
+      });
+      const blob = result.blob;
+      const contentType = result.contentType || blob.type || '';
+      const objectUrl = URL.createObjectURL(blob);
+      body.innerHTML = '';
       if (contentType.startsWith('image/')) {
         const image = document.createElement('img');
-        image.src = url;
+        image.src = objectUrl;
         image.alt = file.filename || file.name;
         body.appendChild(image);
       } else if (contentType.includes('pdf') || (file.filename || '').toLowerCase().endsWith('.pdf')) {
         const frame = document.createElement('iframe');
-        frame.src = url;
+        frame.src = objectUrl;
         body.appendChild(frame);
       } else if (contentType.startsWith('text/') || ['txt','md','json','csv'].includes(((file.filename || '').split('.').pop() || '').toLowerCase())) {
         const pre = document.createElement('pre');
@@ -332,39 +385,28 @@
       } else {
         body.innerHTML = '<div class="workspace-empty">该文件暂不支持内嵌预览，请下载后查看。</div>';
       }
-      const actions = document.createElement('div');
-      actions.className = 'file-preview-actions';
-      const download = document.createElement('button');
-      download.className = 'primary-btn';
-      download.textContent = '下载文件';
-      download.addEventListener('click', () => downloadFile(file, source));
-      actions.appendChild(download);
-      modal.appendChild(head);
-      modal.appendChild(body);
-      modal.appendChild(actions);
-      backdrop.appendChild(modal);
-      document.body.appendChild(backdrop);
-      const closeModal = () => { URL.revokeObjectURL(url); backdrop.remove(); };
+      if (status) status.textContent = '文件预览 · 已完成';
+      const closeModal = () => { URL.revokeObjectURL(objectUrl); backdrop.remove(); };
       close.addEventListener('click', closeModal);
       backdrop.addEventListener('click', event => { if (event.target === backdrop) closeModal(); });
+      download.addEventListener('click', () => downloadFile(file, source, pct => { download.textContent = '下载中 ' + pct + '%'; }));
     } catch (error) {
       console.error(error);
       alert('文件预览失败');
     }
   }
-  async function downloadFile(file, source = 'library') {
+  async function downloadFile(file, source = 'library', onProgress = null) {
     try {
       await ensureToken();
       const base = source === 'library' ? '/library/files/' : '/files/';
-      const res = await fetch(API + base + file.id + '/download', { headers: { Authorization: 'Bearer ' + state.token } });
-      if (!res.ok) throw new Error('下载失败');
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
+      const url = API + base + file.id + '/download';
+      const result = await downloadWithProgress(url, onProgress);
+      const objectUrl = URL.createObjectURL(result.blob);
       const anchor = document.createElement('a');
-      anchor.href = url;
+      anchor.href = objectUrl;
       anchor.download = file.filename || file.name || 'download';
       anchor.click();
-      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
     } catch (error) {
       console.error(error);
       alert('文件下载失败');
@@ -374,17 +416,22 @@
   function downloadLibraryFile(file) { return downloadFile(file, 'library'); }
     async function uploadLibraryFiles(files) {
     if (!files.length) return;
+    const list = $('#libraryFileList');
     try {
       await ensureToken();
       for (const file of files) {
         const form = new FormData();
         form.append('file', file);
-        const res = await fetch(API + '/library/upload', {
-          method: 'POST',
-          headers: { Authorization: 'Bearer ' + state.token },
-          body: form
+        const row = document.createElement('div');
+        row.className = 'file-row';
+        row.innerHTML = '<div class="file-icon">UP</div><div style="min-width:0;flex:1"><div class="file-name">' + escapeHtml(file.name) + '</div><div class="file-meta">上传中 0%</div></div>';
+        list.appendChild(row);
+        const meta = row.querySelector('.file-meta');
+        const res = await uploadWithProgress(API + '/library/upload', form, pct => {
+          meta.textContent = '上传中 ' + pct + '%';
         });
-        if (!res.ok) throw new Error('上传失败');
+        row.remove();
+        if (res.status < 200 || res.status >= 300) throw new Error('上传失败');
       }
       loadLibraryFiles();
     } catch (error) {
@@ -477,13 +524,11 @@
         for (const file of chosen) {
           const form = new FormData();
           form.append('file', file);
-          const res = await fetch(API + '/files/upload', {
-            method: 'POST',
-            headers: { Authorization: 'Bearer ' + state.token },
-            body: form
+          const res = await uploadWithProgress(API + '/files/upload', form, pct => {
+            addFile.textContent = '上传中 ' + pct + '%';
           });
-          if (!res.ok) throw new Error('上传失败');
-          const data = await res.json();
+          if (res.status < 200 || res.status >= 300) throw new Error('上传失败');
+          const data = res.data;
           selected.files.push({
             id: data.id, name: data.filename || file.name, size: data.size ?? file.size,
             type: data.content_type || file.type || '未知类型', addedAt: Date.parse(data.created_at) || now()
@@ -880,13 +925,14 @@
     if (pin) pin.textContent = conv && conv.pinned ? '取消置顶' : '置顶';
   }
   async function ensureToken(force = false) {
-    if (force) { state.token = null; localStorage.removeItem(TOKEN_KEY); }
+    if (force) { state.token = null; clearToken(); state.isGuest = true; }
     if (state.token) return state.token;
     const res = await fetch(API + '/auth/guest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
     if (!res.ok) throw new Error('游客登录失败');
     const data = await res.json();
     state.token = data.access_token;
-    localStorage.setItem(TOKEN_KEY, state.token);
+    saveToken(state.token, false);
+    state.isGuest = true;
     return state.token;
   }
   function tokenEmail() {
@@ -903,9 +949,66 @@
     const email = state.user.email || tokenEmail() || '';
     if ($('#settingsEmail')) $('#settingsEmail').textContent = email || '未登录';
     if ($('#profileNameInput')) $('#profileNameInput').value = name;
-    if ($('#profileAccountHint')) $('#profileAccountHint').textContent = state.token ? '当前账号信息可在此修改。' : '当前为游客模式，登录后可保存数据。';
+    if ($('#profileAccountHint')) $('#profileAccountHint').textContent = state.isGuest ? '当前为游客模式，登录后可保存数据。' : '当前账号信息可在此修改。';
     $$('.profile-avatar').forEach(el => { el.style.background = state.avatarColor; });
     $$('.avatar-color').forEach(btn => btn.classList.toggle('active', btn.dataset.avatarColor === state.avatarColor));
+  }
+  function updateAuthNav() {
+    const navItem = document.querySelector('[data-nav="login"]');
+    if (navItem) {
+      navItem.title = state.isGuest ? '登录' : '切换账号';
+      const navLabel = navItem.querySelector('.nav-label');
+      if (navLabel) navLabel.textContent = state.isGuest ? '登录' : '切换账号';
+    }
+    const settingsLogin = document.querySelector('#view-settings [data-nav="login"]');
+    if (settingsLogin) settingsLogin.textContent = state.isGuest ? '去登录' : '切换账号';
+    updateProfileUI();
+  }
+  function bumpGuestMessageCount() {
+    if (!state.isGuest) return;
+    const key = 'wa_guest_message_count';
+    const shownKey = 'wa_guest_prompt_shown';
+    const count = Number(sessionStorage.getItem(key) || '0') + 1;
+    sessionStorage.setItem(key, String(count));
+    if (count >= 10 && sessionStorage.getItem(shownKey) !== '1') {
+      sessionStorage.setItem(shownKey, '1');
+      showGuestLoginPrompt();
+    }
+  }
+  function showGuestLoginPrompt() {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop open';
+    const modal = document.createElement('div');
+    modal.className = 'modal';
+    modal.style.width = 'min(380px, 100%)';
+    const head = document.createElement('div');
+    head.className = 'modal-head';
+    head.innerHTML = '<div><div class="settings-title">登录后可保存聊天数据</div><p>你已连续使用游客模式，登录或注册后数据将长期保存。</p></div>';
+    const close = document.createElement('button');
+    close.className = 'close-btn';
+    close.textContent = '×';
+    head.appendChild(close);
+    const actions = document.createElement('div');
+    actions.style.display = 'grid';
+    actions.style.gap = '10px';
+    actions.style.marginTop = '16px';
+    const login = document.createElement('button');
+    login.className = 'primary-btn';
+    login.textContent = '登录 / 注册';
+    login.addEventListener('click', () => { backdrop.remove(); show('login'); });
+    const guest = document.createElement('button');
+    guest.className = 'secondary-btn';
+    guest.style.height = '38px';
+    guest.textContent = '继续游客模式';
+    guest.addEventListener('click', () => backdrop.remove());
+    actions.appendChild(login);
+    actions.appendChild(guest);
+    modal.appendChild(head);
+    modal.appendChild(actions);
+    backdrop.appendChild(modal);
+    document.body.appendChild(backdrop);
+    close.addEventListener('click', () => backdrop.remove());
+    backdrop.addEventListener('click', event => { if (event.target === backdrop) backdrop.remove(); });
   }
   async function loadUserProfile() {
     if (!state.token) {
@@ -918,7 +1021,7 @@
       if (res.ok) {
         const data = await res.json();
         state.user = { display_name: data.display_name || '用户', email: data.email || tokenEmail() };
-        localStorage.setItem('user', JSON.stringify(state.user));
+        saveUserRecord(state.user);
       } else {
         const stored = loadJSON('user', null);
         if (stored) state.user = { ...state.user, ...stored };
@@ -1245,26 +1348,34 @@
   }
   async function uploadAttachments(mode, files) {
     if (!files.length) return;
+    const box = document.getElementById(mode + 'Attachments');
     try {
       await ensureToken();
       for (const file of files) {
         const form = new FormData();
         form.append('file', file);
-        const res = await fetch(API + '/files/upload', {
-          method: 'POST',
-          headers: { Authorization: 'Bearer ' + state.token },
-          body: form
+        const chip = document.createElement('div');
+        chip.className = 'attachment-chip';
+        const label = document.createElement('span');
+        label.textContent = file.name + ' · 上传中 0%';
+        chip.appendChild(label);
+        box.appendChild(chip);
+        const res = await uploadWithProgress(API + '/files/upload', form, pct => {
+          label.textContent = file.name + ' · 上传中 ' + pct + '%';
         });
-        if (!res.ok) throw new Error('附件上传失败');
-        const data = await res.json();
+        chip.remove();
+        if (res.status < 200 || res.status >= 300) throw new Error('附件上传失败');
+        const data = res.data;
         state.attachments[mode].push({ id: data.id, name: data.filename || file.name, size: data.size ?? file.size, type: data.content_type || file.type });
       }
       renderAttachments(mode);
     } catch (error) {
       console.error(error);
       alert('附件上传失败，请稍后重试');
+      renderAttachments(mode);
     }
   }
+
   function clearAttachments(mode) {
     state.attachments[mode] = [];
     renderAttachments(mode);
@@ -1290,6 +1401,7 @@
     cfg.menuBtn.disabled = false;
     renderHistory(mode);
     renderProjects();
+    bumpGuestMessageCount();
     const live = appendMessage(cfg.messages, { role: 'assistant', content: '正在思考…', time: null }, { statusText: '思考中', thinking: true });
     const startedAt = performance.now();
     let answer = '';
@@ -1516,11 +1628,13 @@
   }
   async function finishAuth(data) {
     state.token = data.access_token;
-    localStorage.setItem(TOKEN_KEY, state.token);
-    localStorage.setItem('user', JSON.stringify({ id: data.user_id, display_name: data.display_name }));
+    saveToken(state.token, false);
+    state.isGuest = true;
+    saveUserRecord({ id: data.user_id, display_name: data.display_name });
     await loadUserProfile();
     await loadProjectsFromServer();
     await loadSessionsFromServer();
+    updateAuthNav();
     show('chat');
   }
   $$('#authTabs button').forEach(btn => btn.addEventListener('click', () => setAuthMode(btn.dataset.authMode)));
@@ -1530,6 +1644,11 @@
     loginError.style.display = 'none';
     if (!email || !password) {
       loginError.textContent = '请输入邮箱和密码';
+      loginError.style.display = 'block';
+      return;
+    }
+    if (authMode === 'register' && (password.length < 8 || !/[0-9]/.test(password) || !/[A-Za-z]/.test(password))) {
+      loginError.textContent = '密码至少8位，且包含数字和字母';
       loginError.style.display = 'block';
       return;
     }
@@ -1557,6 +1676,7 @@
       await loadUserProfile();
       await loadProjectsFromServer();
       await loadSessionsFromServer();
+      updateAuthNav();
       show('chat');
     } catch (error) {
       loginError.textContent = '游客登录失败，请稍后重试';
@@ -1593,7 +1713,7 @@
       });
       if (!res.ok) throw new Error('保存失败');
       state.user = { ...state.user, display_name: name };
-      localStorage.setItem('user', JSON.stringify(state.user));
+      saveUserRecord(state.user);
       updateProfileUI();
       message.textContent = '用户信息已保存';
       message.classList.remove('error');
@@ -1636,10 +1756,21 @@
   setPrimaryCollapsed(true);
   if (state.token) {
     try { await loadUserProfile(); await loadProjectsFromServer(); await loadSessionsFromServer(); } catch (error) { console.error(error); }
+    updateAuthNav();
     show('chat');
   } else {
-    updateProfileUI();
-    show('login');
+    try {
+      await ensureToken();
+      await loadUserProfile();
+      await loadProjectsFromServer();
+      await loadSessionsFromServer();
+      updateAuthNav();
+      show('chat');
+    } catch (error) {
+      console.error(error);
+      updateProfileUI();
+      show('login');
+    }
   }
   if (innerWidth <= 900) setSecondaryOpen(false);
 })();

@@ -1,5 +1,6 @@
 """Auth routes 鈥?register, login, JWT token issuance."""
 import bcrypt
+import re
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -53,6 +54,8 @@ async def register(req: RegisterRequest, db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(User).where(User.email == req.email))
     if result.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="Email already registered")
+    if len(req.password) < 8 or not re.search(r"[0-9]", req.password) or not re.search(r"[A-Za-z]", req.password):
+        raise HTTPException(status_code=422, detail="密码至少8位，且包含数字和字母")
 
     user = User(
         email=req.email,
