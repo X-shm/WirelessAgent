@@ -1725,6 +1725,37 @@
       saveProfileBtn.disabled = false;
     }
   });
+  const changePasswordBtn = $('#changePasswordBtn');
+  if (changePasswordBtn) changePasswordBtn.addEventListener('click', async () => {
+    const current = $('#currentPassword').value;
+    const next = $('#newPassword').value;
+    const confirm = $('#confirmPassword').value;
+    const message = $('#passwordMessage');
+    message.classList.remove('error');
+    if (!current || !next || !confirm) { message.textContent = '请完整填写密码信息'; message.classList.add('error'); return; }
+    if (next.length < 8 || !/[0-9]/.test(next) || !/[A-Za-z]/.test(next)) { message.textContent = '新密码至少 8 位，且包含数字和字母'; message.classList.add('error'); return; }
+    if (next !== confirm) { message.textContent = '两次输入的新密码不一致'; message.classList.add('error'); return; }
+    changePasswordBtn.disabled = true;
+    try {
+      await ensureToken();
+      const res = await fetch(API + '/auth/me/password', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current_password: current, new_password: next })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || '修改失败');
+      $('#currentPassword').value = '';
+      $('#newPassword').value = '';
+      $('#confirmPassword').value = '';
+      message.textContent = '密码已修改';
+    } catch (error) {
+      message.textContent = error.message || '修改失败';
+      message.classList.add('error');
+    } finally {
+      changePasswordBtn.disabled = false;
+    }
+  });
   const saveApiConfigBtn = $('#saveApiConfigBtn');
   if (saveApiConfigBtn) saveApiConfigBtn.addEventListener('click', () => {
     const config = {
