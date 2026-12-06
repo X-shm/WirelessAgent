@@ -130,6 +130,26 @@ async def update_me(req: ProfileUpdate, request: Request, db: AsyncSession = Dep
     )
 
 
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+@router.post("/me/password")
+async def change_password(req: ChangePasswordRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(User).where(User.id == request.state.user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if not verify_password(req.current_password, user.password_hash):
+        raise HTTPException(status_code=400, detail="当前密码不正确")
+    if len(req.new_password) < 8 or not re.search(r"[0-9]", req.new_password) or not re.search(r"[A-Za-z]", req.new_password):
+        raise HTTPException(status_code=422, detail="新密码至少8位，且包含数字和字母")
+    user.password_hash = hash_password(req.new_password)
+    await db.commit()
+    return {"ok": True}
+
+
 @router.post("/guest", response_model=TokenResponse)
 async def guest(db: AsyncSession = Depends(get_db)):
     """Create a temporary guest user and return a token."""
