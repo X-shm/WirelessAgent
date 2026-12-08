@@ -3,9 +3,14 @@ import bcrypt
 import re
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update
 from app.database import get_db
 from app.models.user import User
+from app.models.session import Session
+from app.models.project import Project
+from app.models.file import File
+from app.models.library_file import LibraryFile
+from app.models.task import Task
 from app.config import settings
 from jose import jwt
 from pydantic import BaseModel, EmailStr
@@ -165,3 +170,33 @@ async def guest(db: AsyncSession = Depends(get_db)):
     await db.refresh(user)
     token = create_token(user)
     return TokenResponse(access_token=token, user_id=user.id, display_name=user.display_name, is_guest=True)
+
+
+class ClaimRequest(BaseModel):
+    guest_token: str
+
+
+@router.post("/claim")
+async def claim_guest_data(req: ClaimRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    """Migrate data owned by the previous guest account into the signed-in user account."""
+    try:
+        payload = jwt.decode(req.guest_token, settings.secret_key, algorithms=[settings.jwt_algorithm])
+    except Exception:
+        raise HTTPException(status_code=401, detail="游客凭据无效")
+    guest_id = payload.get("sub")
+    if not guest_id or guest_id == request.state.user_id:
+        return {"migrated": 0}
+    guest_user = await db.get(User, guest_id)
+    if not guest_user or not guest_user.email.endswith("@anonymous.local"):
+        raise HTTPException(status_code=400, detail="仅支持迁移游客数据")
+
+    migrated = 0
+    for model in (Session, Project, File, LibraryFile, Task):
+        result = await db.execute(
+            update(model).where(model.user_id == guest_id).values(user_id=request.state.user_id)
+        )
+        rowcount = getattr(result, "rowcount", 0) or 0
+        if rowcount > 0:
+            migrated += rowcount
+    await db.commit()
+    return {"migrated": migrated}
