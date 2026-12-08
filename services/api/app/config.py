@@ -3,6 +3,15 @@ from pydantic_settings import BaseSettings
 from pathlib import Path
 
 
+def _find_wireless_tools(start: Path) -> str:
+    """向上查找 packages/wireless_tools（本地仓库与服务器目录深度不同）。"""
+    for parent in start.parents:
+        candidate = parent / "packages" / "wireless_tools"
+        if candidate.is_dir():
+            return str(candidate)
+    return str(start.parents[2] / "packages" / "wireless_tools")
+
+
 class Settings(BaseSettings):
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 
@@ -36,8 +45,8 @@ class Settings(BaseSettings):
     skills_base_path: str = str(Path(__file__).resolve().parent.parent.parent.parent)
     agent_skills_dir: str = str(Path(__file__).resolve().parent.parent / "skills")
 
-    # 无线工具（5G NR CLI）
-    wireless_tools_dir: str = str(Path(__file__).resolve().parents[3] / "packages" / "wireless_tools")
+    # 无线工具（5G NR CLI）；可用环境变量 WIRELESS_TOOLS_DIR 覆盖
+    wireless_tools_dir: str = _find_wireless_tools(Path(__file__).resolve())
     wireless_tool_timeout: float = 30
 
     # Agent 编排

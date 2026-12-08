@@ -5,10 +5,12 @@ set -euo pipefail
 #
 # 目录映射（仓库 -> 服务器 /opt/wireless-agent）：
 #   services/api/app/                 -> backend/app/
+#   services/api/skills/              -> backend/skills/
 #   services/api/requirements-app.txt -> backend/requirements.txt
 #   services/api/scripts/             -> backend/scripts/
 #   apps/web/assets/                  -> frontend/dist/assets/
 #   apps/web/index.html               -> frontend/dist/index.html
+#   packages/wireless_tools/          -> packages/wireless_tools/（5G 仿真 CLI 工具）
 #
 # 敏感文件（backend/.env、backend/*.db、backend/uploads/、
 # backend/chroma_data/）**绝不覆盖**，只动上面的白名单路径。
@@ -21,6 +23,10 @@ BACKUP_DIR="${BASE}/backups"
 # 0. 校验 release 结构
 if [[ ! -d "${RELEASE}/services/api/app" || ! -d "${RELEASE}/apps/web/assets" ]]; then
   echo "ERROR: release 目录结构不完整（缺 services/api/app 或 apps/web/assets）" >&2
+  exit 2
+fi
+if [[ ! -d "${RELEASE}/services/api/skills" || ! -d "${RELEASE}/packages/wireless_tools" ]]; then
+  echo "ERROR: release 缺 services/api/skills 或 packages/wireless_tools（请检查 deploy.yml 打包清单）" >&2
   exit 2
 fi
 
@@ -36,6 +42,15 @@ cp -r "${RELEASE}/services/api/app" "${BASE}/backend/app"
 mkdir -p "${BASE}/backend/scripts"
 cp -f "${RELEASE}/services/api/scripts/"*.py "${BASE}/backend/scripts/" 2>/dev/null || true
 cp -f "${RELEASE}/services/api/requirements-app.txt" "${BASE}/backend/requirements.txt" 2>/dev/null || true
+
+# 2.5 同步技能库（整体替换，清掉已删除的技能）
+rm -rf "${BASE}/backend/skills"
+cp -r "${RELEASE}/services/api/skills" "${BASE}/backend/skills"
+
+# 2.6 同步无线工具（5G NR / 链路工作流 / 通信 CLI，整体替换）
+rm -rf "${BASE}/packages/wireless_tools"
+mkdir -p "${BASE}/packages"
+cp -r "${RELEASE}/packages/wireless_tools" "${BASE}/packages/wireless_tools"
 
 # 3. 同步前端
 mkdir -p "${BASE}/frontend/dist/assets"
