@@ -2,27 +2,52 @@
 name: nr-link-simulation
 description: |
   5G 链路级 BER 仿真实验：调制 → AWGN 加噪 → 解调 → 算误码率。
-  当用户要做「链路仿真 / BER 仿真 / 误码率仿真」但未给参数时触发，用默认小规模参数跑演示。
+  当用户要做「链路仿真 / BER 仿真 / 误码率仿真」但未给参数时触发，用默认参数直接跑完整流程。
 user-invocable: true
 ---
 
 # 5G 链路仿真实验（调制 → 加噪 → 解调 → BER）
 
-用户要做链路仿真但没给参数时，用下面默认参数跑一个演示，并告知用户可改参数重跑。
+用户要做链路仿真但没给参数时，**直接用下面默认参数跑完整 4 步**，不要反问用户；跑完告知可改参数重跑。
 
 ## 默认参数
 - 调制：QPSK；信道：AWGN；SNR：10 dB；比特数：64
 
 ## 流程（依次调用工具，共 4 步）
-1. **调制**：调 `nr_modulation`，args `{"mod":"QPSK","bits":"<64 个 0/1，逗号分隔>"}`。记下输出的 `symbols_real` 与 `symbols_imag`（原始比特也记下，供第 4 步用）。
-2. **加噪**：调 `awgn`，args 的 `signal` 用复数 JSON 对象 `{"real":<symbols_real 数组>,"imag":<symbols_imag 数组>}`，`snr`=10，`signal_power`="measured"。记下输出的 `signal_real` 与 `signal_imag`。
-3. **解调**：调 `nr_modulation`，args `{"mod":"QPSK","inverse":true,"symbols":"<复数数组>"}`。复数数组由第 2 步的 `signal_real`/`signal_imag` 按位合成，格式 `[re0+im0j, re1+im1j, ...]`（例：signal_real=[0.5,0.6]、signal_imag=[0.1,0.2] → symbols="[0.5+0.1j,0.6+0.2j]"）。记下输出的 `bits`。
-4. **算误码率**：调 `biterr`，args `{"x":"<原始比特>","y":"<解调比特>"}`。记下 `num_errors` 与 `error_ratio`。
+
+1. **调制**
+   调 `nr_modulation`，args `{"mod":"QPSK","bits":"<64 个 0/1，逗号分隔>"}`。
+   例：`"bits":"0,1,1,0,..."`（**逗号分隔，不是 JSON 数组**）。
+   记下输出的 `symbols_real`、`symbols_imag`，以及原始比特串。
+
+2. **加噪**
+   调 `awgn`，args：
+   `{"signal":"<JSON 对象>","snr":10,"signal_power":"measured","seed":1}`
+   其中 signal 必须是 `{"real":[第1步 symbols_real],"imag":[第1步 symbols_imag]}` 序列化成的字符串。
+   记下输出的 `signal_real`、`signal_imag`。
+
+3. **解调**
+   调 `nr_modulation`，args `{"mod":"QPSK","inverse":true,"symbols":"<复数数组>"}`。
+   复数数组由第 2 步按位合成，**每个元素写成 `实部+虚部j`，虚部为负时直接用减号**：
+   - ✅ 正确：`[0.5+0.1j, 0.6-0.2j]`
+   - ❌ 错误：`[0.5+-0.1j]` —— 会被静默截断（符号丢失、比特数变少）
+   合成规则：signal_real[i] 为实部，signal_imag[i] 为虚部。
+   记下输出的 `bits`。
+
+4. **算误码率**
+   调 `biterr`，args `{"x":"<JSON 数组>","y":"<JSON 数组>"}`。
+   x、y **都是 JSON 数组格式**（如 `[0,1,1,0,...]`），不是逗号分隔。
+   x = 原始比特（第 1 步），y = 解调比特（第 3 步）。
+   记下 `num_errors`、`error_ratio`。
+
+## 关键校验（必须做）
+- 第 3 步解调出的比特数 **必须等于** 第 1 步原始比特数（64）。若不等，说明复数格式写错了，重做第 3 步（检查是否误写成 `+-`）。
 
 ## 输出
 - 报告：调制方式、SNR、比特数、误码数、误码率。
-- 最后加一句："以上为默认参数（QPSK / AWGN / SNR=10dB / 64 比特）的演示结果，可指定调制、SNR、比特数重跑。"
+- 若误码为 0，补充说明：「SNR=10dB 时 QPSK 理论误码率极低（约 4×10⁻⁶），64 比特样本通常无错；想看误码可降到 0dB 或 -3dB。」
+- 最后加一句：「以上为默认参数（QPSK / AWGN / SNR=10dB / 64 比特）的演示结果，可指定调制、SNR、比特数重跑。」
 
 ## 注意
-- 比特数默认 64，是为了让中间复数数组足够短、便于精确传递；若用户要求更大规模，提醒"大数据量会降低串联精度"。
-- 不要用 LLM 心算替代工具结果；每一步的数值必须来自工具返回。
+- 比特数保持 64：更大规模会让加噪参数超出命令行长度上限而失败。
+- 所有数值必须来自工具返回，不要用 LLM 心算替代。

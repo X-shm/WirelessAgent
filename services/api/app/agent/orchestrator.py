@@ -46,6 +46,8 @@ def _build_system_prompt(
             "\n\n## 可用技能\n"
             + skill_directory
             + "\n需要某技能的详细指令时，调用 use_skill 工具加载其全文并遵循。"
+            + "\n**重要**：若用户要做某类实验（如链路仿真、链路评估/优化、习题解答）但没有给出具体参数，"
+            + "不要反问，先调用 use_skill 加载对应技能，按其默认参数直接执行并输出结果，最后告知用户可改参数重跑。"
         )
     if wireless_directory:
         parts.append(

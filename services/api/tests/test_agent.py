@@ -164,6 +164,9 @@ def test_run_agent_system_prompt_has_skills(monkeypatch):
     assert "可用技能" in seen["sp"]
     assert "wireless-problem-solving" in seen["sp"]
     assert "use_skill" in seen["sp"]
+    # 零参数实验应自动加载模板、不反问
+    assert "没有给出具体参数" in seen["sp"]
+    assert "不要反问" in seen["sp"]
 
 
 def test_run_agent_model_fallback(monkeypatch):
