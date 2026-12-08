@@ -1,4 +1,6 @@
 """记忆模块：长期记忆读写（纯数据层，不依赖工具注册表）。"""
+from __future__ import annotations
+
 from sqlalchemy import select
 
 from app.database import async_session

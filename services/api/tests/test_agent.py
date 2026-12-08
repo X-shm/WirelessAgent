@@ -98,6 +98,22 @@ def test_run_agent_unknown_tool(monkeypatch):
     assert res.tool_calls[0]["result"] == {"error": "未知工具 nope"}
 
 
+def test_annotations_evaluate_on_py311():
+    """回归：类内方法名 list 会遮蔽内置 list，Python 3.11 导入时注解求值即崩。
+
+    本机 3.14 延迟求值会掩盖该问题，故用 get_type_hints 强制求值来复现。
+    """
+    import typing
+
+    from app.agent.memory import MemoryStore
+    from app.agent.skills import SkillLibrary
+
+    for cls in (MemoryStore, SkillLibrary):
+        for name, fn in vars(cls).items():
+            if callable(fn):
+                typing.get_type_hints(fn)  # 抛异常即失败
+
+
 def test_parse_skill_md_frontmatter():
     from app.agent.skills import _parse_skill_md
 

@@ -3,6 +3,8 @@
 纯提示词技能层，不绑定外部工具执行。与 tools 池解耦：技能是「何时/如何做」的领域指令，
 工具是「可调用的函数」。LLM 需要某技能详细指令时，通过 use_skill 工具按名加载全文。
 """
+from __future__ import annotations
+
 import re
 from dataclasses import dataclass
 from pathlib import Path
