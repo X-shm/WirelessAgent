@@ -956,11 +956,11 @@
   function updateAuthNav() {
     const navItem = document.querySelector('[data-nav="login"]');
     if (navItem) {
-      navItem.title = state.isGuest ? '登录' : '切换账号';
+      navItem.title = state.isGuest ? '去登录' : '切换账号';
       const navLabel = navItem.querySelector('.nav-label');
-      if (navLabel) navLabel.textContent = state.isGuest ? '登录' : '切换账号';
+      if (navLabel) navLabel.textContent = state.isGuest ? '去登录' : '切换账号';
     }
-    const settingsLogin = document.querySelector('#view-settings [data-nav="login"]');
+    const settingsLogin = document.querySelector('#profileLoginAction') || document.querySelector('#view-settings [data-nav="login"]');
     if (settingsLogin) settingsLogin.textContent = state.isGuest ? '去登录' : '切换账号';
     updateProfileUI();
   }
@@ -1515,7 +1515,12 @@
   }
   $$('[data-nav]').forEach(el => el.addEventListener('click', event => {
     event.preventDefault();
-    show(el.dataset.nav);
+    const target = el.dataset.nav;
+    if (target === 'login' && !state.isGuest) {
+      logoutToLogin();
+      return;
+    }
+    show(target);
   }));
   $$('[data-function]').forEach(el => el.addEventListener('click', () => {
     show('work');
@@ -1627,9 +1632,26 @@
     if (loginError) { loginError.style.display = 'none'; loginError.textContent = ''; }
   }
   async function finishAuth(data) {
+    const guestToken = sessionStorage.getItem(TOKEN_KEY);
     state.token = data.access_token;
-    saveToken(state.token, false);
-    state.isGuest = true;
+    saveToken(state.token, true);
+    state.isGuest = false;
+    state.conversations = [];
+    state.active = { chat: null, work: null };
+    state.projects = [];
+    state.attachments = { chat: [], work: [] };
+    localStorage.setItem(CONV_KEY, '[]');
+    localStorage.setItem(ACTIVE_KEY, JSON.stringify(state.active));
+    localStorage.setItem(PROJECT_KEY, '[]');
+    if (guestToken && guestToken !== state.token) {
+      try {
+        await fetch(API + '/auth/claim', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ guest_token: guestToken })
+        });
+      } catch (_) {}
+    }
     saveUserRecord({ id: data.user_id, display_name: data.display_name });
     await loadUserProfile();
     await loadProjectsFromServer();
@@ -1637,7 +1659,36 @@
     updateAuthNav();
     show('chat');
   }
+  async function logoutToLogin() {
+    clearToken();
+    state.token = null;
+    state.isGuest = true;
+    state.user = { display_name: '游客', email: '' };
+    state.conversations = [];
+    state.active = { chat: null, work: null };
+    state.projects = [];
+    state.attachments = { chat: [], work: [] };
+    state.sessionModes = {};
+    localStorage.removeItem(CONV_KEY);
+    localStorage.removeItem(ACTIVE_KEY);
+    localStorage.removeItem(PROJECT_KEY);
+    localStorage.removeItem(SESSION_MODES_KEY);
+    localStorage.removeItem('user');
+    updateProfileUI();
+    updateAuthNav();
+    show('login');
+  }
   $$('#authTabs button').forEach(btn => btn.addEventListener('click', () => setAuthMode(btn.dataset.authMode)));
+  const toggleLoginPassword = $('#toggleLoginPassword');
+  if (toggleLoginPassword) toggleLoginPassword.addEventListener('click', () => {
+    const input = $('#loginPassword');
+    if (!input) return;
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    toggleLoginPassword.textContent = show ? '🙈' : '👁';
+    toggleLoginPassword.title = show ? '隐藏密码' : '显示密码';
+    toggleLoginPassword.setAttribute('aria-label', toggleLoginPassword.title);
+  });
   if (loginSubmit) loginSubmit.addEventListener('click', async () => {
     const email = loginEmail.value.trim();
     const password = loginPassword.value;
@@ -1672,7 +1723,7 @@
   if (guestLoginBtn) guestLoginBtn.addEventListener('click', async () => {
     guestLoginBtn.disabled = true;
     try {
-      await ensureToken(true);
+      await ensureToken();
       await loadUserProfile();
       await loadProjectsFromServer();
       await loadSessionsFromServer();
