@@ -25,6 +25,8 @@ user-invocable: true
 ## 用户给参数时
 - 用户说「1000 比特」→ `n_bits: 1000`；说「SNR=0dB」→ `snr_db: 0`；说「16QAM」→ `mod: "16QAM"`。
 - 用户给了具体比特串（如 1,1,0,1）→ 传 `bits`，并让 `n_bits` 与其长度一致。
+- 用户要「画 BER 曲线 / 扫 SNR」→ 调 `link_ber_curve`（snr_start/snr_end/snr_step/n_bits），
+  用返回的 `points` 在回答里整理成表格（SNR | 误码数 | BER），并说明 CSV 已落盘。
 
 ## 输出
 - 报告：调制方式、SNR、比特数、误码数、误码率。

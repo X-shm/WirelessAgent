@@ -17,7 +17,7 @@ from app.services.file_preview import extract_text
 from app.services.rag_service import rag
 from app.config import settings
 from app.limiter import limiter
-from app.agent.orchestrator import run_agent
+from app.agent.orchestrator import run_agent_stream
 from app.services.openclaw_client import openclaw
 from pydantic import BaseModel
 
@@ -166,8 +166,10 @@ async def chat_stream(req: ChatRequest, request: Request, db: AsyncSession = Dep
     async def generate():
         # 工作模式：Agent 编排层（记忆 + 工具池 + Skills 库 + 工具循环）
         if req.mode == "work":
+            answer = ""
+            tool_calls: list[dict] = []
             try:
-                agent_result = await run_agent(
+                async for event in run_agent_stream(
                     user_id,
                     session.id,
                     messages,
@@ -177,20 +179,35 @@ async def chat_stream(req: ChatRequest, request: Request, db: AsyncSession = Dep
                     api_key=req.api_key,
                     mode=req.mode,
                     tool=req.tool,
-                )
+                ):
+                    kind = event.get("event")
+                    if kind in {"tool_start", "tool_end"}:
+                        # 前端据此显示「正在执行工具：xxx」
+                        payload = {
+                            "tool": {
+                                "phase": "start" if kind == "tool_start" else "end",
+                                "name": event.get("name", ""),
+                            }
+                        }
+                        if kind == "tool_end":
+                            payload["tool"]["ok"] = event.get("ok", True)
+                        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    elif kind == "answer":
+                        answer = event.get("text", "")
+                        tool_calls = event.get("tool_calls", [])
             except Exception as error:
                 yield f"data: {json.dumps({'error': _error_text(error)}, ensure_ascii=False)}\n\n"
                 return
 
             # 持久化 assistant 消息（含工具调用轨迹）+ analytics
-            if agent_result.answer:
+            if answer:
                 async with async_session() as save_session:
                     save_session.add(
                         Message(
                             session_id=session.id,
                             role=MessageRole.assistant,
-                            content=agent_result.answer,
-                            tool_calls={"calls": agent_result.tool_calls} if agent_result.tool_calls else None,
+                            content=answer,
+                            tool_calls={"calls": tool_calls} if tool_calls else None,
                         )
                     )
                     save_session.add(
@@ -198,13 +215,13 @@ async def chat_stream(req: ChatRequest, request: Request, db: AsyncSession = Dep
                             session_id=session.id,
                             user_id=user_id,
                             question=message_text,
-                            answer=agent_result.answer,
+                            answer=answer,
                         )
                     )
                     await save_session.commit()
 
             # SSE 逐字符输出最终答案
-            for ch in agent_result.answer:
+            for ch in answer:
                 yield f"data: {json.dumps({'token': ch}, ensure_ascii=False)}\n\n"
             yield f"data: {json.dumps({'done': True, 'message_id': ''})}\n\n"
             return

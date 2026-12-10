@@ -1,19 +1,44 @@
-"""无线工具接入单测：目录加载 / CLI 执行 / 目录注入 / use_tool。"""
+"""无线工具接入单测：目录加载 / CLI 执行 / 检索 / 大数组引用 / BER 曲线。"""
 import asyncio
 
 from app.services.wireless_tool_runner import load_wireless_catalog, run_tool
-from app.agent.tools.wireless import wireless_directory_prompt, _use_tool
+from app.agent.tools.wireless import wireless_directory_prompt, _search_tool, _use_tool
 
 
 def test_load_wireless_catalog():
     catalog = load_wireless_catalog()
-    assert len(catalog) >= 58  # 58 nr_* + 8 workflow
-    assert "nr_modulation" in catalog
-    assert "link_capacity" in catalog
-    assert "radio_link_diagnosis" in catalog
+    assert len(catalog) >= 200  # 全量 211 个工具
+    for name in ("nr_modulation", "link_capacity", "radio_link_diagnosis", "lte_tbs", "wlan_bcc", "ble_waveform"):
+        assert name in catalog, name
     spec = catalog["nr_modulation"]
     assert spec.input_schema["type"] == "object"
     assert "mod" in spec.input_schema["properties"]
+    assert spec.product and spec.status
+
+
+def test_search_tool():
+    async def _run():
+        res = await _search_tool({"query": "ldpc"}, None)
+        assert res["total"] > 0
+        assert any("ldpc" in t["name"] for t in res["tools"])
+        ble = await _search_tool({"query": "ble", "limit": 5}, None)
+        assert all("ble" in (t["name"] + t["description"]).lower() or t["product"] == "Bluetooth Toolbox"
+                   for t in ble["tools"])
+        miss = await _search_tool({"query": "zzz_not_exist"}, None)
+        assert miss["total"] == 0
+
+    asyncio.run(_run())
+
+
+def test_file_path_restriction(tmp_path):
+    catalog = load_wireless_catalog()
+    spec = next((s for s in catalog.values() if any(k.endswith("_file") for k in s.inputs)), None)
+    assert spec is not None
+    file_key = next(k for k in spec.inputs if k.endswith("_file"))
+    outside = run_tool(spec, {file_key: "/etc/passwd"}, timeout=10, data_root=tmp_path)
+    assert "数据目录内" in outside.get("error", "")
+    inside = run_tool(spec, {file_key: "input.json"}, timeout=10, data_root=tmp_path)
+    assert "数据目录内" not in str(inside.get("error", ""))
 
 
 def test_run_nr_modulation():
@@ -84,12 +109,38 @@ def test_run_stdin_tool():
 def test_resolve_refs():
     from app.agent.orchestrator import _resolve_refs
 
-    store = {"data_0": {"bits": [1, 0, 1]}}
+    store = {"data_0": {"bits": [1, 0, 1], "symbols_real": [0.5, 0.6]}}
     resolved = _resolve_refs({"signal": "$ref:data_0", "snr": 10}, store)
-    assert resolved["signal"] == '{"bits": [1, 0, 1]}'
+    assert resolved["signal"] == '{"bits": [1, 0, 1], "symbols_real": [0.5, 0.6]}'
     assert resolved["snr"] == 10
-    # 未知引用保持原样
+    # 点号路径：取字段后序列化，可作下一个工具的大数组入参
+    field = _resolve_refs({"real": "$ref:data_0.symbols_real"}, store)
+    assert field["real"] == "[0.5, 0.6]"
+    # 未知引用/未知字段保持原样
     assert _resolve_refs({"x": "$ref:nope"}, store) == {"x": "$ref:nope"}
+    assert _resolve_refs({"x": "$ref:data_0.nope"}, store) == {"x": "$ref:data_0.nope"}
+
+
+def test_link_ber_curve():
+    from app.agent.tools.link_sim import _link_ber_curve
+
+    async def _run():
+        return await _link_ber_curve({"mod": "QPSK", "snr_start": 0, "snr_end": 4, "snr_step": 2,
+                                      "n_bits": 1000, "seed": 1}, None)
+
+    res = asyncio.run(_run())
+    assert res["modulation"] == "QPSK"
+    assert len(res["points"]) == 3
+    assert all({"snr_db", "num_errors", "ber"} <= set(p) for p in res["points"])
+    from pathlib import Path
+    assert Path(res["csv"]).is_file()
+
+
+def test_link_ber_curve_rejects_too_many_points():
+    from app.agent.tools.link_sim import _link_ber_curve
+
+    res = asyncio.run(_link_ber_curve({"snr_start": 0, "snr_end": 10, "snr_step": 0.1}, None))
+    assert "超过上限" in res["error"]
 
 
 def test_link_ber_sim_default():

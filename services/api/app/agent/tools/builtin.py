@@ -6,7 +6,7 @@ from sqlalchemy import select
 from app.agent.tools.registry import Tool, ToolContext, ToolRegistry
 from app.agent.memory import memory_store
 from app.agent.skills import skill_library
-from app.agent.tools.wireless import _use_tool
+from app.agent.tools.wireless import _search_tool, _use_tool
 from app.agent.tools.link_sim import register_link_sim
 from app.database import async_session
 from app.models.file import File
@@ -269,11 +269,27 @@ def register_builtin(reg: ToolRegistry) -> None:
     )
     reg.register(
         Tool(
-            name="use_tool",
-            description="加载某个 5G NR 无线工具的完整参数说明。需要调用某无线工具（如 nr_modulation/nr_tbs/nr_ldpc）但不确定其参数时先调用，返回该工具的 input_schema。",
+            name="search_tool",
+            description="按关键词检索无线工具（5G NR / LTE / WLAN / 蓝牙 / 通信 / 无线网络）。不确定有哪些工具时先调用它。",
             parameters={
                 "type": "object",
-                "properties": {"name": {"type": "string", "description": "无线工具名（nr_ 开头）"}},
+                "properties": {
+                    "query": {"type": "string", "description": "关键词，如 ble、ldpc、ofdm、tbs、（空则按产品列前若干个）"},
+                    "product": {"type": "string", "description": "可选，限定产品名（如 LTE Toolbox）"},
+                    "limit": {"type": "integer", "description": "返回条数，默认 10，最大 30"},
+                },
+                "required": [],
+            },
+            handler=_search_tool,
+        )
+    )
+    reg.register(
+        Tool(
+            name="use_tool",
+            description="加载某个无线工具的完整参数说明。找到工具名后（或调用常用工具前）先调用它，返回该工具的 input_schema。",
+            parameters={
+                "type": "object",
+                "properties": {"name": {"type": "string", "description": "无线工具名"}},
                 "required": ["name"],
             },
             handler=_use_tool,

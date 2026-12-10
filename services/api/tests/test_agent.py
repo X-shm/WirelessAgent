@@ -217,6 +217,34 @@ def test_run_agent_model_fallback(monkeypatch):
     assert calls["models"] == ["m-kimi", "m-backup"]
 
 
+def test_run_agent_stream_events(monkeypatch):
+    from app.agent.orchestrator import run_agent_stream
+    from app.services.openclaw_client import openclaw
+
+    rounds = {"n": 0}
+
+    async def fake_chat(messages, system_prompt=None, user_id=None, **kwargs):
+        rounds["n"] += 1
+        if rounds["n"] == 1:
+            return {"choices": [{"message": {"content": '<tool_call>\n{"name":"project_list","args":{}}\n</tool_call>'}}]}
+        return {"choices": [{"message": {"content": "完成"}}]}
+
+    monkeypatch.setattr(openclaw, "chat", fake_chat)
+
+    async def _run():
+        events = []
+        async for ev in run_agent_stream("u_agent_test", "s_agent_test", [{"role": "user", "content": "x"}], mode="work"):
+            events.append(ev)
+        return events
+
+    events = asyncio.run(_run())
+    kinds = [e["event"] for e in events]
+    assert kinds == ["tool_start", "tool_end", "answer"]
+    assert events[0]["name"] == "project_list"
+    assert events[1]["ok"] is True
+    assert events[-1]["text"] == "完成"
+
+
 def test_run_agent_wireless_tool(monkeypatch):
     from app.services.openclaw_client import openclaw
 

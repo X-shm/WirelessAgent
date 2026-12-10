@@ -1,8 +1,11 @@
-"""Agent 编排器：组装上下文 + 工具循环 + 返回最终答案。"""
+"""Agent 编排器：组装上下文 + 工具循环 + 事件流 + 返回最终答案。"""
 import asyncio
 import json
 import re
+import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import AsyncIterator
 
 from app.agent.memory import memory_store
 from app.agent.skills import skill_library
@@ -51,9 +54,8 @@ def _build_system_prompt(
         )
     if wireless_directory:
         parts.append(
-            "\n\n## 无线工具（5G NR）\n"
+            "\n\n## 无线工具（5G NR / LTE / WLAN / 蓝牙 / 通信 / 无线网络）\n"
             + wireless_directory
-            + "\n需要调用某无线工具但不确定其参数时，先调用 use_tool 工具加载该工具的完整参数说明。"
         )
     if memory_block:
         parts.append("\n\n" + memory_block)
@@ -74,16 +76,45 @@ def _extract_tool_calls(content: str) -> list[dict]:
 
 
 def _resolve_refs(args, data_store: dict):
-    """递归解析 args 里的 $ref:key 字符串引用，替换成 data_store 里的 JSON 字符串。"""
+    """递归解析 $ref:key 或 $ref:key.field 引用。
+
+    - `$ref:data_0` → 整个结果（字符串则原样，其余 JSON 序列化）
+    - `$ref:data_0.symbols_real` → 取字段后 JSON 序列化，可作下一个工具的大数组入参
+    """
     if isinstance(args, dict):
         return {k: _resolve_refs(v, data_store) for k, v in args.items()}
     if isinstance(args, list):
         return [_resolve_refs(v, data_store) for v in args]
     if isinstance(args, str) and args.startswith("$ref:"):
-        key = args[len("$ref:"):]
-        if key in data_store:
-            return json.dumps(data_store[key], ensure_ascii=False)
+        key, _, field_path = args[len("$ref:"):].partition(".")
+        if key not in data_store:
+            return args
+        value = data_store[key]
+        if field_path:
+            for part in field_path.split("."):
+                if isinstance(value, dict) and part in value:
+                    value = value[part]
+                elif isinstance(value, list) and part.isdigit() and int(part) < len(value):
+                    value = value[int(part)]
+                else:
+                    return args
+        return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     return args
+
+
+def _spill(data_store: dict, run_dir: Path, result: dict, result_str: str) -> dict:
+    """大结果存内存数据区 + 落盘，返回引用摘要。"""
+    key = f"data_{len(data_store)}"
+    data_store[key] = result
+    info: dict = {"$data_ref": key, "size": len(result_str), "preview": result_str[:200]}
+    try:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        path = run_dir / f"{key}.json"
+        path.write_text(result_str, encoding="utf-8")
+        info["file"] = str(path)
+    except OSError:
+        pass
+    return info
 
 
 def _last_message(resp: dict) -> str:
@@ -114,7 +145,7 @@ async def _chat_with_fallback(
     raise last_error
 
 
-async def run_agent(
+async def run_agent_stream(
     user_id: str,
     session_id: str,
     messages: list[dict],
@@ -124,13 +155,11 @@ async def run_agent(
     api_key: str | None = None,
     mode: str = "talk",
     tool: str | None = None,
-) -> AgentResult:
-    """执行 Agent 编排循环。
+) -> AsyncIterator[dict]:
+    """执行 Agent 编排循环并逐事件产出。
 
-    `messages` 已包含当前用户消息（含短期会话历史）。返回最终答案与工具调用轨迹。
-    `base_system_prompt` 为上游（chat 路由）拼好的系统提示（模式/工具/检索/文件上下文），
-    编排器在此基础上追加工具清单与长期记忆块。
-    `mode`/`tool` 用于模型路由；`model`/`api_base_url`/`api_key` 为手动覆盖（优先）。
+    事件：{"event":"tool_start","name":..} / {"event":"tool_end","name":..,"ok":bool,"summary":str}
+    末尾必定产出 {"event":"answer","text":..,"tool_calls":[...]}。
     """
     reg = build_default_registry()
     ctx = ToolContext(user_id=user_id)
@@ -143,6 +172,7 @@ async def run_agent(
 
     tool_calls: list[dict] = []
     data_store: dict = {}
+    run_dir = Path(settings.agent_data_dir) / uuid.uuid4().hex[:12]
     candidates = model_router.resolve(mode, tool, model, api_base_url, api_key)
 
     for _ in range(settings.agent_max_tool_rounds):
@@ -151,12 +181,14 @@ async def run_agent(
         calls = _extract_tool_calls(content)
 
         if not calls:
-            return AgentResult(answer=content, tool_calls=tool_calls)
+            yield {"event": "answer", "text": content, "tool_calls": tool_calls}
+            return
 
         for call in calls:
             name = call["name"]
             raw_args = call.get("args", {}) or {}
             args = _resolve_refs(raw_args, data_store)
+            yield {"event": "tool_start", "name": name}
             tool = reg.get(name)
             if tool is not None:
                 try:
@@ -167,17 +199,25 @@ async def run_agent(
                 spec = get_wireless_spec(name)
                 if spec is not None:
                     try:
-                        result = await asyncio.to_thread(run_tool, spec, args, settings.wireless_tool_timeout)
+                        result = await asyncio.to_thread(
+                            run_tool, spec, args, settings.wireless_tool_timeout, run_dir
+                        )
                     except Exception as e:  # noqa: BLE001
                         result = {"error": f"工具执行失败: {e}"}
                 else:
                     result = {"error": f"未知工具 {name}"}
-            # 大结果存数据区，返回引用 + 摘要，避免大数组回填 LLM
+            ok = not (isinstance(result, dict) and result.get("error"))
+            summary = ""
+            if isinstance(result, dict):
+                if result.get("error"):
+                    summary = str(result["error"])[:120]
+                else:
+                    summary = "完成"
+            yield {"event": "tool_end", "name": name, "ok": ok, "summary": summary}
+            # 大结果存数据区 + 落盘，返回引用 + 摘要，避免大数组回填 LLM
             result_str = json.dumps(result, ensure_ascii=False)
             if len(result_str) > DATA_THRESHOLD:
-                key = f"data_{len(data_store)}"
-                data_store[key] = result
-                result = {"$data_ref": key, "size": len(result_str), "preview": result_str[:200]}
+                result = _spill(data_store, run_dir, result, result_str)
             tool_calls.append({"name": name, "args": raw_args, "result": result})
             messages.append(
                 {"role": "assistant", "content": f"<tool_call>\n{json.dumps(call, ensure_ascii=False)}\n</tool_call>"}
@@ -188,4 +228,35 @@ async def run_agent(
 
     # 达到最大轮次仍要工具：让模型基于已有信息给出回答
     resp = await _chat_with_fallback(messages, system_prompt, session_id, candidates)
-    return AgentResult(answer=_last_message(resp), tool_calls=tool_calls)
+    yield {"event": "answer", "text": _last_message(resp), "tool_calls": tool_calls}
+
+
+async def run_agent(
+    user_id: str,
+    session_id: str,
+    messages: list[dict],
+    base_system_prompt: str | None = None,
+    model: str | None = None,
+    api_base_url: str | None = None,
+    api_key: str | None = None,
+    mode: str = "talk",
+    tool: str | None = None,
+) -> AgentResult:
+    """执行编排循环并返回最终结果（run_agent_stream 的薄包装）。"""
+    answer = ""
+    tool_calls: list[dict] = []
+    async for event in run_agent_stream(
+        user_id,
+        session_id,
+        messages,
+        base_system_prompt=base_system_prompt,
+        model=model,
+        api_base_url=api_base_url,
+        api_key=api_key,
+        mode=mode,
+        tool=tool,
+    ):
+        if event.get("event") == "answer":
+            answer = event.get("text", "")
+            tool_calls = event.get("tool_calls", [])
+    return AgentResult(answer=answer, tool_calls=tool_calls)

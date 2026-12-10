@@ -1,7 +1,7 @@
-"""5G NR 无线工具执行器：加载 nr_* 工具目录 + subprocess 执行 CLI。
+"""无线工具执行器：加载全部工具目录 + subprocess 执行 CLI。
 
 复用 packages/wireless_tools 已验证的 catalog 加载与 CLI 执行逻辑（去掉 MCP 协议层），
-把 5G NR Toolbox 的 58 个 nr_* 工具暴露给编排层调用。
+把 5G NR / LTE / WLAN / 蓝牙 / 通信 / 无线网络 / 工作流 共 211 个工具暴露给编排层调用。
 """
 from __future__ import annotations
 
@@ -17,11 +17,6 @@ from typing import Any
 
 from app.config import settings
 
-# 5G Toolbox 工具名均以 nr_ 开头；链路工作流工具 product 为 WirelessAgent Workflow
-NR_PREFIX = "nr_"
-WORKFLOW_PRODUCT = "WirelessAgent Workflow"
-# 链路仿真核心通信工具（加噪 / 误码 / 理论误码率 / SNR 换算 / Q 函数）
-COMM_TOOLS = {"awgn", "biterr", "symerr", "ber_awgn", "ber_fading", "fading_channel", "convert_snr", "q_function"}
 MAX_OUTPUT_BYTES = 1_000_000
 SUPPORTED_TYPES = {"string", "integer", "number", "boolean", "enum", "float"}
 
@@ -34,6 +29,8 @@ class WirelessToolSpec:
     inputs: dict[str, dict[str, Any]]
     subcommands: dict[str, dict[str, Any]]
     input_schema: dict[str, Any]
+    product: str = ""
+    status: str = ""
 
 
 def _wireless_root() -> Path:
@@ -120,35 +117,36 @@ def _input_schema(
 
 
 def load_wireless_catalog() -> dict[str, WirelessToolSpec]:
-    """加载 5G NR（nr_*）+ 链路工作流 + 通信工具目录；目录缺失时返回空（编排层优雅降级）。"""
+    """加载全部无线工具目录；目录缺失时返回空（编排层优雅降级）。"""
     root = _wireless_root()
     registry_path = root / "tool_registry.json"
     if not registry_path.is_file():
         return {}
     registry = json.loads(registry_path.read_text(encoding="utf-8"))
-    entries = [
-        item for item in registry["tools"]
-        if item["name"].startswith(NR_PREFIX)
-        or item.get("product") == WORKFLOW_PRODUCT
-        or item["name"] in COMM_TOOLS
-    ]
 
     catalog: dict[str, WirelessToolSpec] = {}
-    for entry in entries:
+    for entry in registry["tools"]:
         name = entry["name"]
-        schema = json.loads((root / f"tools/{name}.schema.json").read_text(encoding="utf-8"))
+        schema_path = root / f"tools/{name}.schema.json"
         script = root / "tools" / f"{name}.py"
-        if not script.is_file():
-            raise FileNotFoundError(script)
-        inputs = schema.get("inputs", {})
-        subcommands = schema.get("subcommands", {})
+        if not schema_path.is_file() or not script.is_file():
+            continue  # 单个工具缺失不拖垮整个目录
+        try:
+            schema = json.loads(schema_path.read_text(encoding="utf-8"))
+            inputs = schema.get("inputs", {})
+            subcommands = schema.get("subcommands", {})
+            input_schema = _input_schema(name, inputs, subcommands)
+        except (ValueError, json.JSONDecodeError):
+            continue
         catalog[name] = WirelessToolSpec(
             name=name,
             description=schema.get("description", ""),
             script=script,
             inputs=inputs,
             subcommands=subcommands,
-            input_schema=_input_schema(name, inputs, subcommands),
+            input_schema=input_schema,
+            product=str(entry.get("product") or ""),
+            status=str(entry.get("status") or ""),
         )
     return catalog
 
@@ -186,7 +184,38 @@ def _cli_args(spec: WirelessToolSpec, arguments: dict[str, Any]) -> list[str]:
     return args
 
 
-def run_tool(spec: WirelessToolSpec, arguments: dict[str, Any], timeout: float) -> dict[str, Any]:
+def _restrict_file_paths(
+    arguments: dict[str, Any], data_root: Path | None
+) -> tuple[dict[str, Any], str | None]:
+    """*_file 参数必须落在数据目录内，防止任意路径读写。"""
+    if data_root is None:
+        return arguments, None
+    root = Path(data_root).resolve()
+    prepared = dict(arguments)
+    for name, value in arguments.items():
+        if not (name.endswith("_file") and isinstance(value, str)):
+            continue
+        raw = value.strip()
+        if not raw or "\x00" in raw:
+            return arguments, f"{name} 路径非法"
+        proposed = Path(raw).expanduser()
+        try:
+            resolved = (proposed if proposed.is_absolute() else root / proposed).resolve()
+        except (OSError, ValueError):
+            return arguments, f"{name} 路径非法"
+        if not resolved.is_relative_to(root):
+            return arguments, f"{name} 必须位于数据目录内"
+        root.mkdir(parents=True, exist_ok=True)
+        prepared[name] = str(resolved)
+    return prepared, None
+
+
+def run_tool(
+    spec: WirelessToolSpec,
+    arguments: dict[str, Any],
+    timeout: float,
+    data_root: Path | None = None,
+) -> dict[str, Any]:
     """subprocess 执行 CLI，返回 JSON dict（复用 server._run_cli 逻辑，去掉 MCP 层）。"""
     if not isinstance(arguments, dict):
         return {"error": "arguments must be an object"}
@@ -195,6 +224,9 @@ def run_tool(spec: WirelessToolSpec, arguments: dict[str, Any], timeout: float) 
             return {"error": f"{name} must be finite"}
         if isinstance(value, str) and "\x00" in value:
             return {"error": f"{name} contains a NUL character"}
+    arguments, path_error = _restrict_file_paths(arguments, data_root)
+    if path_error:
+        return {"error": path_error}
 
     # mcp_stdin 参数：值经 stdin 传入，命令行该参数传 "-"
     stdin_fields = [name for name, field in spec.inputs.items() if field.get("mcp_stdin") and name in arguments]
