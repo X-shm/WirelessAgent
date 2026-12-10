@@ -92,6 +92,41 @@ def test_resolve_refs():
     assert _resolve_refs({"x": "$ref:nope"}, store) == {"x": "$ref:nope"}
 
 
+def test_link_ber_sim_default():
+    from app.agent.tools.link_sim import _link_ber_sim
+
+    result = asyncio.run(_link_ber_sim({}, None))
+    assert result["modulation"] == "QPSK"
+    assert result["n_bits"] == 64
+    assert "ber" in result
+    assert "num_errors" in result
+
+
+def test_link_ber_sim_1000_bits():
+    """大规模比特必须走复合工具（数组不经过 LLM 上下文）。"""
+    from app.agent.tools.link_sim import _link_ber_sim
+
+    result = asyncio.run(_link_ber_sim({"n_bits": 1000, "snr_db": 10, "seed": 1}, None))
+    assert result["n_bits"] == 1000
+    assert result["n_symbols"] == 500
+    assert "ber" in result
+
+
+def test_link_ber_sim_low_snr_shows_errors():
+    from app.agent.tools.link_sim import _link_ber_sim
+
+    result = asyncio.run(_link_ber_sim({"n_bits": 1000, "snr_db": -3, "seed": 1}, None))
+    assert result["num_errors"] > 0
+    assert result["ber"] > 0
+
+
+def test_link_ber_sim_invalid_mod():
+    from app.agent.tools.link_sim import _link_ber_sim
+
+    result = asyncio.run(_link_ber_sim({"mod": "8PSK"}, None))
+    assert "error" in result
+
+
 def test_catalog_missing_dir_graceful(monkeypatch):
     from app.config import settings
     import app.agent.tools.wireless as wmod
