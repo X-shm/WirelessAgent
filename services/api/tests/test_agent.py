@@ -90,6 +90,41 @@ def test_run_agent_retries_after_fake_tool_failure(monkeypatch):
     assert res.tool_calls[0]["name"] == "project_list"
 
 
+def test_run_agent_falls_back_when_gateway_fails(monkeypatch):
+    """网关返回 'Agent couldn't generate a response' 时降级为普通回答，不把报错抛给用户。"""
+    from app.services.openclaw_client import openclaw
+
+    rounds = {"n": 0, "prompts": []}
+
+    async def fake_chat(messages, system_prompt=None, user_id=None, **kwargs):
+        rounds["n"] += 1
+        rounds["prompts"].append(system_prompt or "")
+        if rounds["n"] == 1:
+            return {"choices": [{"message": {"content":
+                "Agent couldn't generate a response. Note: some tool actions may have already been executed "
+                "— please verify before retrying."}}]}
+        return {"choices": [{"message": {"content": "降级后的正常回答"}}]}
+
+    monkeypatch.setattr(openclaw, "chat", fake_chat)
+
+    async def _run():
+        return await run_agent("u_agent_test", "s_agent_test", [{"role": "user", "content": "做一个5G链路仿真实验"}], mode="work")
+
+    res = asyncio.run(_run())
+    assert res.answer == "降级后的正常回答"
+    assert rounds["n"] == 2
+    # 降级请求使用最小提示词（不含工具清单/技能正文）
+    fallback_prompt = rounds["prompts"][1]
+    assert len(fallback_prompt) < 200
+    assert "工具清单" not in fallback_prompt
+
+
+def test_prompt_is_compact_without_schema():
+    sp = _build_system_prompt(build_default_registry(), "", injected_skills="技能正文")
+    assert "参数 schema" not in sp
+    assert len(sp) < 5000
+
+
 def test_memory_store_roundtrip():
     async def _run():
         await memory_store.add("u_agent_test", "研究方向", "5G NR", importance=5)

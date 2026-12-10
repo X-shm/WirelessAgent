@@ -50,9 +50,11 @@ class ToolRegistry:
         ]
 
     def describe(self) -> str:
-        """生成给 LLM 看的工具清单文本（文本协议用）。"""
+        """生成给 LLM 看的工具清单（只列名称 + 一句描述，schema 走 use_tool 按需查询）。
+
+        不输出 JSON Schema：网关侧模型可能把 schema 误判为原生函数定义并尝试调用。
+        """
         lines = []
         for t in self._tools.values():
-            params = json.dumps(t.parameters, ensure_ascii=False)
-            lines.append(f"- {t.name}: {t.description}\n  参数 schema: {params}")
+            lines.append(f"- {t.name}: {t.description}")
         return "\n".join(lines)
