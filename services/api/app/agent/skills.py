@@ -12,6 +12,18 @@ from pathlib import Path
 from app.config import settings
 
 
+# 关键词 → 技能名（命中即把技能正文直接注入，不依赖模型调 use_skill）
+SKILL_TRIGGERS: dict[str, tuple[str, ...]] = {
+    "nr-link-simulation": (
+        "链路仿真", "链路级", "ber仿真", "ber 仿真", "误码率仿真", "误码率",
+        "5g仿真", "5g 仿真", "仿真实验",
+    ),
+    "nr-tbs-mcs": ("tbs", "mcs", "传输块大小"),
+    "wireless-link-experiment": ("链路评估", "链路容量", "链路诊断", "链路优化", "容量评估"),
+    "wireless-problem-solving": ("习题", "做题", "解题"),
+}
+
+
 @dataclass
 class Skill:
     name: str
@@ -112,6 +124,19 @@ class SkillLibrary:
     def names(self) -> list[str]:
         self._ensure_loaded()
         return list(self._skills.keys())
+
+    def match(self, text: str) -> list[Skill]:
+        """按关键词确定性匹配技能（避免依赖模型主动调 use_skill）。"""
+        if not text:
+            return []
+        lowered = text.lower()
+        matched: list[Skill] = []
+        for name, keywords in SKILL_TRIGGERS.items():
+            if any(k.lower() in lowered for k in keywords):
+                skill = self.get(name)
+                if skill is not None:
+                    matched.append(skill)
+        return matched
 
     def directory_prompt(self) -> str:
         """生成给 LLM 看的技能目录文本（仅名称 + 描述摘要）。"""

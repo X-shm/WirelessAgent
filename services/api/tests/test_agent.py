@@ -48,6 +48,48 @@ def test_system_prompt_includes_tools_and_memory():
     assert "5G NR" in sp
 
 
+def test_skill_match_zero_param_request():
+    from app.agent.skills import skill_library
+
+    matched = [s.name for s in skill_library.match("做一个5G链路仿真实验")]
+    assert "nr-link-simulation" in matched
+    assert "nr-tbs-mcs" in [s.name for s in skill_library.match("算一下 TBS 和 MCS")]
+    assert skill_library.match("你好呀") == []
+
+
+def test_prompt_forbids_native_function_calling():
+    sp = _build_system_prompt(build_default_registry(), "", injected_skills="## 技能：x\n步骤")
+    assert "不具备任何「函数调用" in sp
+    assert "isn't available" in sp
+    assert "已加载的技能" in sp
+
+
+def test_run_agent_retries_after_fake_tool_failure(monkeypatch):
+    from app.services.openclaw_client import openclaw
+
+    rounds = {"n": 0}
+
+    async def fake_chat(messages, system_prompt=None, user_id=None, **kwargs):
+        rounds["n"] += 1
+        if rounds["n"] == 1:
+            return {"choices": [{"message": {"content":
+                'I can\'t use the tool "use_skill" here because it isn\'t available.'}}]}
+        if rounds["n"] == 2:
+            return {"choices": [{"message": {"content":
+                '<tool_call>\n{"name":"project_list","args":{}}\n</tool_call>'}}]}
+        return {"choices": [{"message": {"content": "重试后完成"}}]}
+
+    monkeypatch.setattr(openclaw, "chat", fake_chat)
+
+    async def _run():
+        return await run_agent("u_agent_test", "s_agent_test", [{"role": "user", "content": "x"}], mode="work")
+
+    res = asyncio.run(_run())
+    assert res.answer == "重试后完成"
+    assert rounds["n"] == 3
+    assert res.tool_calls[0]["name"] == "project_list"
+
+
 def test_memory_store_roundtrip():
     async def _run():
         await memory_store.add("u_agent_test", "研究方向", "5G NR", importance=5)
