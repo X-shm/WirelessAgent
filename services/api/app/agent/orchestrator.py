@@ -34,23 +34,31 @@ def _build_system_prompt(
     base_prompt: str | None = None,
     skill_directory: str = "",
     wireless_directory: str = "",
+    injected_skills: str = "",
 ) -> str:
     parts = [base_prompt or settings.wireless_prompt]
     parts.append(
-        "\n\n## 可用工具\n"
-        "你可以调用以下工具获取信息或执行操作。需要调用时，输出一个 <tool_call> 块，内容是 JSON：\n"
+        "\n\n## 工具使用方式（必须遵守）\n"
+        "你不具备任何「函数调用 / tool calling」能力。不要尝试调用函数，"
+        "也不要输出「工具不可用 / isn't available」之类的内容——那一定是错误行为。\n"
+        "需要工具时，**只能输出下面这种纯文本块**：\n"
         "<tool_call>\n{\"name\": \"工具名\", \"args\": {参数}}\n</tool_call>\n"
-        "一次可输出多个 <tool_call> 块。调用后你会收到 <tool_result>，请基于结果继续，或直接给出最终回答。\n"
-        "如果不需要工具，直接正常回答即可，不要输出 <tool_call>。"
+        "一次可输出多个 <tool_call> 块。系统执行后会把结果以 <tool_result> 回给你，"
+        "你据此继续，或给出最终回答。不需要工具时直接正常回答。"
     )
     parts.append("\n工具清单：\n" + reg.describe())
     if skill_directory:
         parts.append(
             "\n\n## 可用技能\n"
             + skill_directory
-            + "\n需要某技能的详细指令时，调用 use_skill 工具加载其全文并遵循。"
-            + "\n**重要**：若用户要做某类实验（如链路仿真、链路评估/优化、习题解答）但没有给出具体参数，"
-            + "不要反问，先调用 use_skill 加载对应技能，按其默认参数直接执行并输出结果，最后告知用户可改参数重跑。"
+            + "\n需要某技能全文时，输出 <tool_call>{\"name\":\"use_skill\",\"args\":{\"name\":\"技能名\"}}</tool_call> 获取。"
+            + "\n**重要**：用户要做实验但没有给出具体参数时，不要反问，直接按技能默认参数执行并输出结果，"
+            "最后告知可改参数重跑。"
+        )
+    if injected_skills:
+        parts.append(
+            "\n\n## 已加载的技能（直接按其中步骤执行，不要再读取技能、不要调用 use_skill）\n"
+            + injected_skills
         )
     if wireless_directory:
         parts.append(
@@ -60,6 +68,24 @@ def _build_system_prompt(
     if memory_block:
         parts.append("\n\n" + memory_block)
     return "\n".join(parts)
+
+
+# 模型误以为在调原生函数而放弃的特征话术（命中则纠正重试一次）
+_TOOL_FAILURE_HINTS = (
+    "isn't available",
+    "is not available",
+    "can't use the tool",
+    "cannot use the tool",
+    "工具不可用",
+    "无法调用",
+    "不能调用",
+)
+
+_CORRECTION_PROMPT = (
+    "提醒：你无法调用任何函数，也不需要。请直接用纯文本块形式重试，不要解释、不要提工具可用性：\n"
+    "<tool_call>\n{\"name\": \"工具名\", \"args\": {参数}}\n</tool_call>\n"
+    "若上方系统提示已给出技能步骤，请按其步骤直接输出 <tool_call> 调用对应工具（例如 link_ber_sim）。"
+)
 
 
 def _extract_tool_calls(content: str) -> list[dict]:
@@ -167,13 +193,22 @@ async def run_agent_stream(
     memories = await memory_store.list(user_id, settings.memory_top_k)
     memory_block = memory_store.to_prompt(memories)
     skill_directory = skill_library.directory_prompt()
+    # 按用户最新消息确定性加载技能（不依赖模型主动调 use_skill）
+    last_user_text = next(
+        (str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user"), ""
+    )
+    matched_skills = skill_library.match(last_user_text)[:2]
+    injected_skills = "\n\n".join(skill_library.body_prompt(s) for s in matched_skills)
     wireless_directory = wireless_directory_prompt()
-    system_prompt = _build_system_prompt(reg, memory_block, base_system_prompt, skill_directory, wireless_directory)
+    system_prompt = _build_system_prompt(
+        reg, memory_block, base_system_prompt, skill_directory, wireless_directory, injected_skills
+    )
 
     tool_calls: list[dict] = []
     data_store: dict = {}
     run_dir = Path(settings.agent_data_dir) / uuid.uuid4().hex[:12]
     candidates = model_router.resolve(mode, tool, model, api_base_url, api_key)
+    corrected = False
 
     for _ in range(settings.agent_max_tool_rounds):
         resp = await _chat_with_fallback(messages, system_prompt, session_id, candidates)
@@ -181,6 +216,12 @@ async def run_agent_stream(
         calls = _extract_tool_calls(content)
 
         if not calls:
+            # 模型误以为在调原生函数而放弃：纠正一次后重试
+            lowered = content.lower()
+            if not corrected and any(hit in lowered for hit in _TOOL_FAILURE_HINTS):
+                corrected = True
+                messages.append({"role": "user", "content": _CORRECTION_PROMPT})
+                continue
             yield {"event": "answer", "text": content, "tool_calls": tool_calls}
             return
 
