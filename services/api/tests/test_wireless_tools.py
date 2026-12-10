@@ -136,6 +136,35 @@ def test_link_ber_curve():
     assert Path(res["csv"]).is_file()
 
 
+def test_nr_ldpc_ber_sim_shows_coding_gain():
+    from app.agent.tools.nr_experiments import _nr_ldpc_ber_sim
+
+    res = asyncio.run(_nr_ldpc_ber_sim({"snr_db": 2, "zc": 64, "seed": 1}, None))
+    assert res["info_bits"] == 22 * 64
+    assert res["coded_ber"] < res["uncoded_ber"]
+
+
+def test_nr_evm_curve():
+    from app.agent.tools.nr_experiments import _nr_evm_curve
+
+    res = asyncio.run(_nr_evm_curve({"snr_start": 0, "snr_end": 10, "snr_step": 5, "n_bits": 2000}, None))
+    assert len(res["points"]) == 3
+    values = [p["evm_rms_percent"] for p in res["points"]]
+    assert values[0] > values[1] > values[2]  # SNR 升高 EVM 下降
+    from pathlib import Path
+    assert Path(res["csv"]).is_file()
+
+
+def test_nr_throughput_curve():
+    from app.agent.tools.nr_experiments import _nr_throughput_curve
+
+    res = asyncio.run(_nr_throughput_curve({"snr_start": 0, "snr_end": 12, "snr_step": 6, "n_bits": 4008}, None))
+    assert len(res["points"]) == 3
+    values = [p["throughput_mbps"] for p in res["points"]]
+    assert values[0] < values[-1]
+    assert all(p["tbs_bits"] > 0 for p in res["points"])
+
+
 def test_link_ber_curve_rejects_too_many_points():
     from app.agent.tools.link_sim import _link_ber_curve
 

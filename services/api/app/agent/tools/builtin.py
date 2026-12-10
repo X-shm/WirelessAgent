@@ -8,6 +8,7 @@ from app.agent.memory import memory_store
 from app.agent.skills import skill_library
 from app.agent.tools.wireless import _search_tool, _use_tool
 from app.agent.tools.link_sim import register_link_sim
+from app.agent.tools.nr_experiments import register_nr_experiments
 from app.database import async_session
 from app.models.file import File
 from app.models.paper import Paper
@@ -296,3 +297,4 @@ def register_builtin(reg: ToolRegistry) -> None:
         )
     )
     register_link_sim(reg)
+    register_nr_experiments(reg)
