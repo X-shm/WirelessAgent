@@ -19,3 +19,5 @@ aiofiles>=24.1.0
 slowapi
 pypdf>=5.0.0
 pymupdf>=1.24.0
+numpy>=1.24
+scipy>=1.10

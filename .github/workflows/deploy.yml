@@ -17,8 +17,10 @@ jobs:
             apps/web/assets \
             apps/web/index.html \
             services/api/app \
+            services/api/skills \
             services/api/requirements-app.txt \
             services/api/scripts \
+            packages/wireless_tools \
             infra/deploy.sh
 
       - name: 上传并部署

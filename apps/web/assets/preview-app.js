@@ -1471,6 +1471,11 @@
           if (!payload) continue;
           try {
             const item = JSON.parse(payload);
+            if (item.tool) {
+              // 工作模式：显示后端工具执行进度
+              const phase = item.tool.phase === 'start' ? '正在执行工具：' : '工具完成：';
+              setStatus(phase + (item.tool.name || ''));
+            }
             if (item.token) {
               answer += item.token;
               live.bubble.classList.remove('thinking');

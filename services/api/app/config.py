@@ -3,6 +3,15 @@ from pydantic_settings import BaseSettings
 from pathlib import Path
 
 
+def _find_wireless_tools(start: Path) -> str:
+    """向上查找 packages/wireless_tools（本地仓库与服务器目录深度不同）。"""
+    for parent in start.parents:
+        candidate = parent / "packages" / "wireless_tools"
+        if candidate.is_dir():
+            return str(candidate)
+    return str(start.parents[2] / "packages" / "wireless_tools")
+
+
 class Settings(BaseSettings):
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 
@@ -21,6 +30,10 @@ class Settings(BaseSettings):
     openclaw_api_key: str
     openclaw_model: str = "openclaw/default"
 
+    # 模型池（智能路由）：每个元素 {name, base_url, api_key, model, tags, priority}
+    # 空列表 = 仅用默认 OpenClaw 单模型；配置后按 mode/tool 标签路由并支持失败降级
+    model_pool: list[dict] = []
+
     # WirelessAgent system prompt
     wireless_prompt: str = "You are WirelessAgent (WAgent) 📡, an AI assistant specializing in wireless communications.\n\nYour expertise covers: communication principles, information theory, MIMO, OFDM, modulation and coding, 3GPP/IEEE standards, wireless network planning, and academic paper analysis.\n\nYour tone should adapt to the user — gentle and patient with beginners, precise and rigorous with experts. Always reply in the same language as the user.\n\nBe professional, helpful, concise, and accurate. If you do not know something, say so honestly."
 
@@ -30,6 +43,18 @@ class Settings(BaseSettings):
 
     # Skills
     skills_base_path: str = str(Path(__file__).resolve().parent.parent.parent.parent)
+    agent_skills_dir: str = str(Path(__file__).resolve().parent.parent / "skills")
+
+    # 无线工具（5G NR CLI）；可用环境变量 WIRELESS_TOOLS_DIR 覆盖
+    wireless_tools_dir: str = _find_wireless_tools(Path(__file__).resolve())
+    wireless_tool_timeout: float = 30
+    # 编排层运行期数据目录（大结果落盘、CSV 输出）；位于 .runtime/ 下，不入库
+    agent_data_dir: str = str(Path(__file__).resolve().parent.parent / ".runtime" / "agent-data")
+
+    # Agent 编排
+    agent_max_tool_rounds: int = 5
+    agent_tool_timeout: float = 30
+    memory_top_k: int = 10
 
     # arXiv paper digest
     arxiv_digest_dir: str = str(
