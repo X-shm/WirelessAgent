@@ -1,6 +1,7 @@
 """Agent 编排器：组装上下文 + 工具循环 + 事件流 + 返回最终答案。"""
 import asyncio
 import json
+import logging
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -16,6 +17,8 @@ from app.config import settings
 from app.services.openclaw_client import openclaw
 from app.services.model_router import ModelSpec, model_router
 from app.services.wireless_tool_runner import run_tool
+
+logger = logging.getLogger(__name__)
 
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 # 工具结果 JSON 超过该长度时存数据区并返回 $data_ref 引用，避免大数组塞进 LLM 上下文
@@ -44,7 +47,8 @@ def _build_system_prompt(
         "需要工具时，**只能输出下面这种纯文本块**：\n"
         "<tool_call>\n{\"name\": \"工具名\", \"args\": {参数}}\n</tool_call>\n"
         "一次可输出多个 <tool_call> 块。系统执行后会把结果以 <tool_result> 回给你，"
-        "你据此继续，或给出最终回答。不需要工具时直接正常回答。"
+        "你据此继续，或给出最终回答。不需要工具时直接正常回答。\n"
+        "参数不确定时，先输出 <tool_call>{\"name\":\"use_tool\",\"args\":{\"name\":\"工具名\"}}</tool_call> 查询参数。"
     )
     parts.append("\n工具清单：\n" + reg.describe())
     if skill_directory:
@@ -85,6 +89,18 @@ _CORRECTION_PROMPT = (
     "提醒：你无法调用任何函数，也不需要。请直接用纯文本块形式重试，不要解释、不要提工具可用性：\n"
     "<tool_call>\n{\"name\": \"工具名\", \"args\": {参数}}\n</tool_call>\n"
     "若上方系统提示已给出技能步骤，请按其步骤直接输出 <tool_call> 调用对应工具（例如 link_ber_sim）。"
+)
+
+# OpenClaw 网关自身失败时返回的话术（不是模型回答）
+_GATEWAY_FAILURE_HINTS = (
+    "couldn't generate a response",
+    "could not generate a response",
+    "agent couldn't",
+    "tool actions may have already been executed",
+)
+
+_FALLBACK_SYSTEM_PROMPT = (
+    "你是一名无线通信助手。请直接用简洁中文回答用户问题，不要使用任何工具，不要输出 <tool_call>。"
 )
 
 
@@ -166,9 +182,30 @@ async def _chat_with_fallback(
                 api_key=spec.api_key,
             )
         except Exception as e:  # noqa: BLE001
+            logger.warning("model call failed (model=%s base=%s): %s", spec.model, spec.base_url, e)
             last_error = e
     assert last_error is not None
     raise last_error
+
+
+def _looks_like_gateway_failure(content: str) -> bool:
+    """网关自身失败（非模型回答），或返回空内容。"""
+    if not content.strip():
+        return True
+    lowered = content.lower()
+    return any(hint in lowered for hint in _GATEWAY_FAILURE_HINTS)
+
+
+async def _fallback_answer(
+    messages: list[dict], session_id: str, candidates: list[ModelSpec]
+) -> str:
+    """网关失败时降级：最小提示、不带工具，尽量给用户一个正常回答。"""
+    try:
+        resp = await _chat_with_fallback(messages[-2:], _FALLBACK_SYSTEM_PROMPT, session_id, candidates)
+        return _last_message(resp).strip()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("fallback answer failed: %s", exc)
+        return ""
 
 
 async def run_agent_stream(
@@ -222,6 +259,18 @@ async def run_agent_stream(
                 corrected = True
                 messages.append({"role": "user", "content": _CORRECTION_PROMPT})
                 continue
+            # 网关自身失败：不把原始报错抛给用户，降级用最小提示再答一次
+            if _looks_like_gateway_failure(content):
+                logger.warning(
+                    "gateway failure content (session=%s): %r", session_id, content[:300]
+                )
+                text = await _fallback_answer(messages, session_id, candidates)
+                yield {
+                    "event": "answer",
+                    "text": text or "当前模型服务繁忙，请稍后重试 📡",
+                    "tool_calls": tool_calls,
+                }
+                return
             yield {"event": "answer", "text": content, "tool_calls": tool_calls}
             return
 
