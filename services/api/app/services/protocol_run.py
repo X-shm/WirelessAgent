@@ -20,6 +20,7 @@ from app.services.protocol_attachment import extract_protocol_attachment
 from app.services.protocol_chat import ProtocolCitations, retrieve_protocol_evidence, rewrite_chinese_protocol_query
 from app.services.protocol_index import open_protocol_index
 from app.services.protocol_retrieval import ProtocolRerankError, retrieval_parameters
+from app.services.protocol_router import classify_protocol_intent
 from app.services.protocol_scope import ProtocolScopeUnavailable, requested_protocol_scope
 from app.services import protocol_run_store as store
 
@@ -143,12 +144,27 @@ async def _prepare_prompt(run, key=None):
             api_key=key,
         ),
     )
+    intent = await make_step(
+        "intent_router",
+        partial(
+            classify_protocol_intent,
+            search_query,
+            model=run.inputs.get("model"),
+            api_base_url=run.inputs.get("base_url"),
+            api_key=key,
+        ),
+    )
+    extra_kwargs = {}
     if search_query != raw_query:
-        result = await retrieve_protocol_evidence(
-            search_query, collection=indexed["collection"], scope_query=raw_query, step=make_step,
-        )
-    else:
-        result = await retrieve_protocol_evidence(raw_query, collection=indexed["collection"], step=make_step)
+        extra_kwargs["scope_query"] = raw_query
+    if intent and intent.get("intent") not in (None, "general"):
+        extra_kwargs["intent"] = intent
+    result = await retrieve_protocol_evidence(
+        search_query if search_query != raw_query else raw_query,
+        collection=indexed["collection"],
+        step=make_step,
+        **extra_kwargs,
+    )
     renderer = ProtocolCitations(result["evidence"])
     prompt = run.inputs["prompt"] + "\n\n" + files + renderer.prompt
     input_bytes = len(prompt.encode()) + sum(len(message["content"].encode()) for message in run.inputs["messages"])

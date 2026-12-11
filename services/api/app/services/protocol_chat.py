@@ -75,13 +75,13 @@ async def rewrite_chinese_protocol_query(query: str, *, model=None, api_base_url
     return query
 
 
-async def retrieve_protocol_evidence(query: str, *, collection=None, scope_query=None, step=_run_once) -> dict:
+async def retrieve_protocol_evidence(query: str, *, collection=None, scope_query=None, intent=None, step=_run_once) -> dict:
     key = settings.dashscope_api_key.get_secret_value().strip()
     if not key:
         raise RuntimeError("DASHSCOPE_API_KEY is missing")
     retriever = await run_sync(_load_protocol_retriever, collection)
     async with httpx.AsyncClient() as http:
-        return await retriever.search(query, http, key, scope_query=scope_query, step=step)
+        return await retriever.search(query, http, key, scope_query=scope_query, intent=intent, step=step)
 
 
 class ProtocolCitations:

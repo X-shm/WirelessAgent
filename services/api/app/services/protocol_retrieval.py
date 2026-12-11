@@ -7,6 +7,7 @@ import httpx
 from anyio.to_thread import run_sync
 
 from .protocol_index import MODEL, dense_protocol_search, embed_protocol_query
+from .protocol_router import apply_intent_preference
 from .protocol_scope import ProtocolScopeUnavailable, mentioned_protocol_specs, requested_protocol_scope
 
 
@@ -400,7 +401,7 @@ class ProtocolRetriever:
         return selected
 
     async def search(self, query: str, http: httpx.AsyncClient, api_key: str, *, document_id: str | None = None,
-                     scope_query: str | None = None, step=_run_once) -> dict:
+                     scope_query: str | None = None, intent: dict | None = None, step=_run_once) -> dict:
         scope_source = scope_query or query
         requested = requested_protocol_scope(scope_source)
         has_positive_scope = any(not selector.get("exclude") for selector in requested)
@@ -446,12 +447,15 @@ class ProtocolRetriever:
 
         reranked = await step("rerank", rerank, remote=True)
         result["trace"]["rerank"] = _trace(reranked)
+        ranked_for_selection = apply_intent_preference(reranked, intent, self.chunk_content_types) if intent else reranked
         allow_references = bool(_REFERENCES_QUERY.search(scope_source) or _REFERENCES_QUERY.search(query))
-        ids = self._select_evidence(reranked, preferred_specs, document_ids, allow_references=allow_references)
+        ids = self._select_evidence(ranked_for_selection, preferred_specs, document_ids, allow_references=allow_references)
         passages = await step("evidence", partial(run_sync, self._passages, ids, document_ids))
         result["evidence"] = [passages[chunk_id] for chunk_id in ids]
         if preferred_specs:
             result["preferred_specs"] = preferred_specs
+        if intent and intent.get("intent") not in (None, "general"):
+            result["intent"] = intent["intent"]
         return result
 
     async def _rerank(self, query, ids, documents, http: httpx.AsyncClient, api_key):
