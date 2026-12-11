@@ -1,5 +1,6 @@
 """Prepare protocol evidence and render only citations available in this turn."""
 
+import asyncio
 import json
 import logging
 import re
@@ -12,9 +13,10 @@ from anyio.to_thread import run_sync
 from app.config import settings
 from app.services.chroma_service import chroma
 from app.services.openclaw_client import openclaw
+from app.services.protocol_aux import AUX_LLM_TIMEOUT, resolve_aux_llm
 from app.services.protocol_index import official_protocol_url, open_protocol_index, published_collection_name
 from app.services.protocol_retrieval import ProtocolRetriever, _run_once
-from app.services.protocol_router import classify_protocol_intent
+from app.services.protocol_router import classify_protocol_intent, parse_intent_response, should_route_intent
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,19 @@ _REWRITE_PROMPT = (
     "for retrieving official 3GPP specifications. Preserve any exact TS numbers, Release/version numbers, "
     "clause numbers, and NF/API names. Output only the English search query with no explanation."
 )
+_REWRITE_AND_ROUTE_PROMPT = (
+    "Translate the user's Chinese 3GPP/wireless question into one concise English technical search query "
+    "for retrieving official 3GPP specifications, and classify its intent.\n"
+    "Preserve any exact TS numbers, Release/version numbers, clause numbers, and NF/API names.\n"
+    "Intents:\n"
+    '- "architecture": overall system/domain architecture, functional entities, reference points\n'
+    '- "procedure": step-by-step signalling call flow, trigger sequence, establishment/update/release flow\n'
+    '- "field_definition": specific IE/attribute/field/API parameter/data model or terminology definition\n'
+    '- "version_comparison": comparing two Releases or versions of a specification\n'
+    '- "general": anything else\n'
+    'Output strict JSON only: {"query":"<english query>","intent":"architecture"|"procedure"|"field_definition"|"version_comparison"|"general"}'
+)
+_JSON_BLOCK = re.compile(r"\{.*\}", re.S)
 _CITATION_FIELDS = (
     "document_id", "spec", "release", "version", "clause", "pdf_page_start", "authority", "content_type",
 )
@@ -57,15 +72,19 @@ async def warm_protocol_retriever() -> bool:
 async def rewrite_chinese_protocol_query(query: str, *, model=None, api_base_url=None, api_key=None) -> str:
     if not _HAS_CJK.search(query):
         return query
+    aux = resolve_aux_llm(model=model, api_base_url=api_base_url, api_key=api_key)
     try:
-        response = await openclaw.chat(
-            [{"role": "user", "content": query}],
-            system_prompt=_REWRITE_PROMPT,
-            model=model,
-            api_base_url=api_base_url,
-            api_key=api_key,
-            temperature=0,
-            max_tokens=120,
+        response = await asyncio.wait_for(
+            openclaw.chat(
+                [{"role": "user", "content": query}],
+                system_prompt=_REWRITE_PROMPT,
+                model=aux["model"],
+                api_base_url=aux["api_base_url"],
+                api_key=aux["api_key"],
+                temperature=0,
+                max_tokens=120,
+            ),
+            timeout=AUX_LLM_TIMEOUT,
         )
         content = ((response.get("choices") or [{}])[0].get("message") or {}).get("content", "")
         rewritten = " ".join(content.strip().strip('"').strip("'").split())
@@ -74,6 +93,51 @@ async def rewrite_chinese_protocol_query(query: str, *, model=None, api_base_url
     except Exception:
         pass
     return query
+
+
+async def rewrite_and_route_chinese_query(query: str, *, model=None, api_base_url=None, api_key=None) -> dict:
+    """For CJK queries, translate to English and classify intent in one fast auxiliary LLM call."""
+    if not _HAS_CJK.search(query):
+        return {"query": query, "intent": None}
+    aux = resolve_aux_llm(model=model, api_base_url=api_base_url, api_key=api_key)
+    try:
+        response = await asyncio.wait_for(
+            openclaw.chat(
+                [{"role": "user", "content": query}],
+                system_prompt=_REWRITE_AND_ROUTE_PROMPT,
+                model=aux["model"],
+                api_base_url=aux["api_base_url"],
+                api_key=aux["api_key"],
+                temperature=0,
+                max_tokens=160,
+            ),
+            timeout=AUX_LLM_TIMEOUT,
+        )
+        content = ((response.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+    except Exception:
+        return {"query": query, "intent": None}
+
+    match = _JSON_BLOCK.search(content or "")
+    if match:
+        try:
+            payload = json.loads(match.group(0))
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            raw_q = payload.get("query")
+            rewritten = " ".join(str(raw_q).strip().strip('"').strip("'").split()) if isinstance(raw_q, str) else ""
+            final_query = rewritten if (rewritten and len(rewritten) <= 240 and not _HAS_CJK.search(rewritten)) else query
+            intent = (
+                parse_intent_response(match.group(0))
+                if should_route_intent(final_query)
+                else {"intent": "general", "preferred_content_types": []}
+            )
+            return {"query": final_query, "intent": intent}
+
+    plain = " ".join(content.strip().strip('"').strip("'").split())
+    if plain and len(plain) <= 240 and not _HAS_CJK.search(plain):
+        return {"query": plain, "intent": None}
+    return {"query": query, "intent": None}
 
 
 async def retrieve_protocol_evidence(

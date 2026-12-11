@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     chroma_persist_dir: str = "./chroma_data"
     dashscope_api_key: SecretStr = SecretStr("")
     embedding_model: str | None = None  # Accepted for existing server .env files.
+    protocol_aux_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    protocol_aux_model: str = "qwen-flash"
+    protocol_aux_api_key: SecretStr = SecretStr("")
 
     # Skills
     skills_base_path: str = str(Path(__file__).resolve().parent.parent.parent.parent)

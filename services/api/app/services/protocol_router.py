@@ -1,9 +1,11 @@
 """Lightweight LLM intent router for broad 3GPP protocol queries."""
 
+import asyncio
 import json
 import re
 
 from app.services.openclaw_client import openclaw
+from app.services.protocol_aux import AUX_LLM_TIMEOUT, resolve_aux_llm
 
 
 INTENT_CONTENT_TYPES = {
@@ -57,15 +59,19 @@ async def classify_protocol_intent(
     """Classify broad protocol query intent; falls back to 'general' on any error."""
     if not should_route_intent(query):
         return {"intent": "general", "preferred_content_types": []}
+    aux = resolve_aux_llm(model=model, api_base_url=api_base_url, api_key=api_key)
     try:
-        response = await openclaw.chat(
-            [{"role": "user", "content": query}],
-            system_prompt=_ROUTER_PROMPT,
-            model=model,
-            api_base_url=api_base_url,
-            api_key=api_key,
-            temperature=0,
-            max_tokens=60,
+        response = await asyncio.wait_for(
+            openclaw.chat(
+                [{"role": "user", "content": query}],
+                system_prompt=_ROUTER_PROMPT,
+                model=aux["model"],
+                api_base_url=aux["api_base_url"],
+                api_key=aux["api_key"],
+                temperature=0,
+                max_tokens=60,
+            ),
+            timeout=AUX_LLM_TIMEOUT,
         )
         content = ((response.get("choices") or [{}])[0].get("message") or {}).get("content", "")
         return parse_intent_response(content)

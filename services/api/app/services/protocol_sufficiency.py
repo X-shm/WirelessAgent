@@ -1,9 +1,11 @@
 """Post-rerank evidence sufficiency judgment and cross-protocol primary selection."""
 
+import asyncio
 import json
 import re
 
 from app.services.openclaw_client import openclaw
+from app.services.protocol_aux import AUX_LLM_TIMEOUT, resolve_aux_llm
 
 
 # Initial conservative thresholds; calibrate against labeled evaluation sets before tuning.
@@ -125,15 +127,19 @@ async def judge_protocol_evidence(
         return {"status": "fallback", "chunk_ids": None, "gap_note": ""}
 
     user_msg = json.dumps({"question": question, "candidates": cards}, ensure_ascii=False)
+    aux = resolve_aux_llm(model=model, api_base_url=api_base_url, api_key=api_key)
     try:
-        response = await openclaw.chat(
-            [{"role": "user", "content": user_msg}],
-            system_prompt=_JUDGE_PROMPT,
-            model=model,
-            api_base_url=api_base_url,
-            api_key=api_key,
-            temperature=0,
-            max_tokens=300,
+        response = await asyncio.wait_for(
+            openclaw.chat(
+                [{"role": "user", "content": user_msg}],
+                system_prompt=_JUDGE_PROMPT,
+                model=aux["model"],
+                api_base_url=aux["api_base_url"],
+                api_key=aux["api_key"],
+                temperature=0,
+                max_tokens=300,
+            ),
+            timeout=AUX_LLM_TIMEOUT,
         )
         content = ((response.get("choices") or [{}])[0].get("message") or {}).get("content", "")
     except Exception:
