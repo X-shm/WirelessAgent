@@ -788,6 +788,10 @@
       chip.title = tool ? '点击退出当前功能，恢复通用工作模式' : '';
       chip.style.cursor = tool ? 'pointer' : '';
     }
+    if (!tool && modes.work && modes.work.input) {
+      const v = modes.work.input.value;
+      if (v === '请帮我检索相关标准：' || v === '请帮我解答这道题：') modes.work.input.value = '';
+    }
   }
   function protocolCitationPage(source) {
     const page = source && source.pdf_page_start;
@@ -1553,11 +1557,17 @@
       const attachmentIds = (state.attachments[mode] || []).map(file => file.id).filter(Boolean);
       const fileIds = [...new Set([...projectFileIds, ...attachmentIds])];
       const apiConfig = loadJSON('wa_api_config_v1', {});
+      let effectiveTool = mode === 'work' ? state.workTool : null;
+      let cleanMessage = text;
+      if (mode === 'work' && /^请帮我检索相关标准[:：]\s*/.test(cleanMessage)) {
+        effectiveTool = 'search';
+        cleanMessage = cleanMessage.replace(/^请帮我检索相关标准[:：]\s*/, '').trim() || text;
+      }
       const payload = {
         session_id: conv.sessionId,
-        message: text,
+        message: cleanMessage,
         mode: mode === 'work' ? 'work' : 'talk',
-        tool: mode === 'work' ? state.workTool : null,
+        tool: effectiveTool,
         file_ids: fileIds,
         model: apiConfig.model || null,
         api_base_url: apiConfig.api_base_url || null,
