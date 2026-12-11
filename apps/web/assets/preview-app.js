@@ -1530,6 +1530,8 @@
     live.bubble.appendChild(actionWrap);
     let protocolRequestId = null;
     let protocolSeq = 0;
+    let streamAbort = null;
+    let userCanceled = false;
     const clearAction = () => { actionWrap.innerHTML = ''; actionWrap.style.display = 'none'; };
     const showCancelAction = reqId => {
       actionWrap.innerHTML = '';
@@ -1538,14 +1540,14 @@
       btn.type = 'button';
       btn.textContent = '停止检索';
       btn.style.cssText = 'font-size:12px;padding:3px 10px;border-radius:6px;border:1px solid var(--line);background:var(--surface2);cursor:pointer;';
-      btn.addEventListener('click', async () => {
+      btn.addEventListener('click', () => {
+        userCanceled = true;
         btn.disabled = true;
         btn.textContent = '正在停止…';
-        try {
-          await fetch(API + '/chat/protocol/' + reqId + '/cancel', {
-            method: 'POST', headers: { Authorization: 'Bearer ' + state.token }
-          });
-        } catch (_) {}
+        fetch(API + '/chat/protocol/' + reqId + '/cancel', {
+          method: 'POST', headers: { Authorization: 'Bearer ' + state.token }
+        }).catch(() => {});
+        if (streamAbort) streamAbort.abort();
       });
       actionWrap.appendChild(btn);
     };
@@ -1638,10 +1640,12 @@
         if (buffer.trim()) buffer.split('\n').forEach(handleLine);
         return { citations: localCitations, protocolDone: localDone };
       };
+      streamAbort = new AbortController();
       let res = await fetch(API + '/chat/stream', {
         method: 'POST',
         headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: streamAbort.signal
       });
       if (res.status === 401 || res.status === 404) {
         if (res.status === 401) await ensureToken(true);
@@ -1652,10 +1656,12 @@
         if (state.active[mode] === oldId) state.active[mode] = newSession;
         saveState();
         payload.session_id = conv.sessionId;
+        streamAbort = new AbortController();
         res = await fetch(API + '/chat/stream', {
           method: 'POST',
           headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
+          signal: streamAbort.signal
         });
       }
       if (!res.ok || !res.body) throw new Error('对话接口不可用');
@@ -1678,10 +1684,13 @@
               retryBtn.disabled = true;
               retryBtn.textContent = '正在续跑…';
               try {
+                userCanceled = false;
+                streamAbort = new AbortController();
                 const resumeRes = await fetch(API + '/chat/protocol/' + protocolRequestId + '/resume', {
                   method: 'POST',
                   headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ after: protocolSeq, retry: true, api_key: apiConfig.api_key || null })
+                  body: JSON.stringify({ after: protocolSeq, retry: true, api_key: apiConfig.api_key || null }),
+                  signal: streamAbort.signal
                 });
                 if (!resumeRes.ok || !resumeRes.body) throw new Error('续跑失败');
                 finished = false;
@@ -1689,9 +1698,16 @@
                 const resumed = await consumeStream(resumeRes);
                 clearAction();
                 applyFinalState(resumed.citations, resumed.protocolDone);
-              } catch (_) {
-                retryBtn.disabled = false;
-                retryBtn.textContent = '继续 / 重试';
+              } catch (resumeErr) {
+                clearAction();
+                if (userCanceled || (resumeErr && resumeErr.name === 'AbortError')) {
+                  live.bubble.classList.remove('thinking');
+                  live.body.innerHTML = renderText(answer ? answer + '\n\n⚠️ 已取消本次标准检索。' : '⚠️ 已取消本次标准检索。');
+                  finish('已取消');
+                } else {
+                  retryBtn.disabled = false;
+                  retryBtn.textContent = '继续 / 重试';
+                }
               }
             });
             actionWrap.appendChild(retryBtn);
@@ -1715,10 +1731,15 @@
       applyFinalState(citations, protocolDone);
     } catch (error) {
       clearAction();
-      console.error(error);
       live.bubble.classList.remove('thinking');
-      live.body.innerHTML = '⚠️ 对话服务暂时不可用，请稍后重试。';
-      finish('回复失败');
+      if (userCanceled || (error && error.name === 'AbortError')) {
+        live.body.innerHTML = renderText(answer ? answer + '\n\n⚠️ 已取消本次标准检索。' : '⚠️ 已取消本次标准检索。');
+        finish('已取消');
+      } else {
+        console.error(error);
+        live.body.innerHTML = '⚠️ 对话服务暂时不可用，请稍后重试。';
+        finish('回复失败');
+      }
     } finally {
       clearInterval(timer);
       cfg.send.disabled = false;
