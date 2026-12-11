@@ -6,7 +6,7 @@ import httpx
 
 from services.api.app.services import protocol_index, protocol_retrieval as retrieval
 from services.api.app.services.protocol_scope import (
-    ProtocolScopeUnavailable, mentioned_protocol_specs, requested_protocol_scope,
+    ProtocolScopeUnavailable, format_scope_unavailable, mentioned_protocol_specs, requested_protocol_scope,
 )
 
 
@@ -391,3 +391,33 @@ class ProtocolRetrievalTests(unittest.IsolatedAsyncioTestCase):
         ranking = [(self.ids[0], 0.99), (self.ids[1], 0.80)]
         self.assertEqual(self.retriever._select_evidence(ranking, [], limit=1), [self.ids[1]])
         self.assertEqual(self.retriever._select_evidence(ranking, [], limit=1, allow_references=True), [self.ids[0]])
+
+    async def test_out_of_index_spec_and_missing_version_report_available_versions(self):
+        self.use_multiple_protocols()
+        captured = []
+
+        async def record_scope(stage, operation, *, remote=False):
+            value = await operation()
+            captured.append((stage, value))
+            return value
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(Mock(side_effect=AssertionError))) as http:
+            with self.assertRaises(ProtocolScopeUnavailable):
+                await self.retriever.search("Explain RRC reconfiguration in TS 38.331.", http, "test-key", step=record_scope)
+        stage, scope = captured[-1]
+        self.assertEqual(stage, "scope")
+        self.assertEqual(scope["available_versions"], {"3GPP TS 38.331": []})
+        msg = format_scope_unavailable(scope)
+        self.assertIn("3GPP TS 38.331", msg)
+        self.assertIn("没有 3GPP TS 38.331 的可用版本", msg)
+
+        captured.clear()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(Mock(side_effect=AssertionError))) as http:
+            with self.assertRaises(ProtocolScopeUnavailable):
+                await self.retriever.search("Compare TS 29.512 v17.6.0 with v18.5.0.", http, "test-key", step=record_scope)
+        stage, scope = captured[-1]
+        self.assertEqual(scope["available_versions"], {"3GPP TS 29.512": ["Rel-17 v17.6.0", "Rel-19 v19.7.0"]})
+        msg = format_scope_unavailable(scope)
+        self.assertIn("3GPP TS 29.512 v18.5.0", msg)
+        self.assertIn("Rel-17 v17.6.0", msg)
+        self.assertIn("Rel-19 v19.7.0", msg)

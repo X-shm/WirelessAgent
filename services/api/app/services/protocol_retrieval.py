@@ -172,6 +172,20 @@ class ProtocolRetriever:
             items.sort()
             self.clause_chunks[key] = [chunk_id for _, _, chunk_id in items]
 
+    def _available_versions(self, spec, available):
+        versions = set()
+        for doc_id in available:
+            doc_spec, release, version = self.document_metadata[doc_id]
+            if doc_spec != spec:
+                continue
+            parts = []
+            if release not in (None, "", "None"):
+                parts.append(f"Rel-{release}")
+            if version:
+                parts.append(f"v{version}")
+            versions.add(" ".join(parts) or doc_id)
+        return sorted(versions)
+
     async def _scope(self, requested, document_id):
         available = set(self.document_metadata)
         if document_id:
@@ -179,6 +193,7 @@ class ProtocolRetriever:
         allowed_ids = set()
         excluded_ids = set()
         missing = []
+        available_versions = {}
         for selector in requested:
             matches = {
                 candidate_id for candidate_id, (spec, release, version) in self.document_metadata.items()
@@ -192,10 +207,15 @@ class ProtocolRetriever:
                 continue
             if not matches:
                 missing.append(selector)
+                if selector.get("spec") and selector["spec"] not in available_versions:
+                    available_versions[selector["spec"]] = self._available_versions(selector["spec"], available)
             allowed_ids.update(matches)
         if all(selector.get("exclude") for selector in requested):
             allowed_ids = available
-        return {"requested": requested, "document_ids": sorted(allowed_ids - excluded_ids), "missing": missing}
+        result = {"requested": requested, "document_ids": sorted(allowed_ids - excluded_ids), "missing": missing}
+        if available_versions:
+            result["available_versions"] = available_versions
+        return result
 
     def _dense(self, vector, document_ids):
         hits = dense_protocol_search(self.collection, vector, top_k=DENSE_TOP_K, document_ids=document_ids, include_content=False)
@@ -411,6 +431,23 @@ class ProtocolRetriever:
             if scope["missing"] or not scope["document_ids"]:
                 raise ProtocolScopeUnavailable()
             document_ids = tuple(scope["document_ids"])
+        elif preferred_specs:
+            indexed_specs = {meta[0] for meta in self.document_metadata.values() if meta[0]}
+            missing_specs = [
+                {"spec": spec, "release": None, "version": None}
+                for spec in preferred_specs
+                if indexed_specs and spec not in indexed_specs
+            ]
+            if missing_specs:
+                async def _missing_spec_scope():
+                    return {
+                        "requested": missing_specs,
+                        "document_ids": [],
+                        "missing": missing_specs,
+                        "available_versions": {item["spec"]: [] for item in missing_specs},
+                    }
+                await step("scope", _missing_spec_scope)
+                raise ProtocolScopeUnavailable()
         vector = await step("embedding", partial(embed_protocol_query, query, http, api_key), remote=True)
         dense = await step("dense", partial(run_sync, self._dense, vector, document_ids))
         bm25 = await step("bm25", partial(run_sync, self._lexical, query, document_ids))

@@ -861,6 +861,7 @@
   }
   function protocolErrorText(item) {
     if (!item) return '标准检索失败，请稍后重试。';
+    if (item.error_detail) return item.error_detail;
     if (item.error_kind === 'scope_unavailable') return '未在当前协议库中找到所请求的 3GPP 规范或版本范围。';
     if (item.error_kind === 'billing') return '检索或重排服务余额不足，请检查 DashScope 计费状态。';
     if (item.error_kind === 'credential') return '自定义模型缺少可用 API Key，请重新配置后重试。';

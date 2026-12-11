@@ -11,6 +11,7 @@ from app.models.message import Message, MessageRole
 from app.models.protocol_run import ProtocolCheckpoint, ProtocolEvent, ProtocolRun
 from app.models.protocol_search_log import ProtocolSearchLog
 from app.models.session import Session
+from app.services.protocol_scope import format_scope_unavailable
 
 
 LEASE_TIME = timedelta(seconds=20)
@@ -257,12 +258,15 @@ async def done_payload(run):
         expired = run.status not in TERMINAL and (
             not run.inputs or utcnow() - run.updated_at > CHECKPOINT_TTL
         )
-        return {
+        payload = {
             "done": True, "request_id": run.request_id, "status": "expired" if expired else run.status, "stage": run.stage,
             "message_id": run.message_id or "", "answer": log.answer, "citations": log.citations,
             "retryable": not expired and (run.status == "paused" or run.error_kind in RETRYABLE),
             "error_kind": "expired" if expired else run.error_kind, "seq": run.last_seq,
         }
+        if not expired and run.error_kind == "scope_unavailable":
+            payload["error_detail"] = format_scope_unavailable((log.retrieval or {}).get("scope"))
+        return payload
 
 
 async def _delete_checkpoints(db, request_ids):
