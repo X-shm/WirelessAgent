@@ -15,7 +15,7 @@ INTENT_CONTENT_TYPES = {
 }
 INTENT_BOOST = 0.04
 
-_CLAUSE_REF = re.compile(r"\b\d+\.\d+\.\d+")
+_CLAUSE_REF = re.compile(r"(?<![vV\d.])\b\d+\.\d+\.\d+\b")
 _JSON_BLOCK = re.compile(r"\{.*\}", re.S)
 _ROUTER_PROMPT = (
     "Classify the user's 3GPP protocol question into one intent:\n"
