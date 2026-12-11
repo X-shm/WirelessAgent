@@ -14,7 +14,7 @@ from app.models.file import File
 from app.models.paper import Paper
 from app.models.project import Project
 from app.models.task import Task
-from app.services.rag_service import rag
+from app.services.protocol_chat import retrieve_protocol_evidence, rewrite_chinese_protocol_query
 from app.task_status import TaskStatus, ensure_transition
 
 
@@ -22,11 +22,32 @@ async def _rag_search(args: dict, ctx: ToolContext) -> dict:
     q = (args.get("q") or args.get("query") or "").strip()
     if not q:
         return {"error": "缺少查询词 q"}
-    top_k = int(args.get("top_k", 5) or 5)
     try:
-        hits = await rag.search(q, top_k)
+        top_k = max(1, min(int(args.get("top_k", 5) or 5), 5))
+        search_q = await rewrite_chinese_protocol_query(q)
+        result = await retrieve_protocol_evidence(
+            search_q,
+            scope_query=q if search_q != q else None,
+        )
+        rows = result.get("evidence", [])[:top_k]
+        per_item = max(250, min(550, 2800 // max(1, len(rows))))
+        hits = []
+        for row in rows:
+            meta = row.get("metadata") or {}
+            text = " ".join((row.get("text") or "").split())
+            if len(text) > per_item:
+                text = text[:per_item].rstrip() + "..."
+            hits.append({
+                "chunk_id": row["chunk_id"],
+                "spec": meta.get("spec"),
+                "version": meta.get("version"),
+                "clause": meta.get("clause"),
+                "section_path": meta.get("section_path"),
+                "pdf_page_start": meta.get("pdf_page_start"),
+                "text": text,
+            })
     except Exception as e:  # noqa: BLE001
-        return {"error": f"知识库检索失败: {e}", "results": []}
+        return {"error": f"3GPP 协议检索失败: {e}", "results": []}
     return {"query": q, "results": hits, "total": len(hits)}
 
 

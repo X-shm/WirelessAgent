@@ -771,6 +771,103 @@
   function renderText(text) {
     return escapeHtml(text).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/\n/g, '<br>');
   }
+  function stripProtocolMarkers(content) {
+    let text = content || '';
+    while (true) {
+      const updated = text.replace(/^\[\[(?:FILES:[^\]]+|TOOL:(?:search|homework))\]\]\n?/, '');
+      if (updated === text) return text;
+      text = updated;
+    }
+  }
+  function setWorkTool(tool) {
+    state.workTool = tool || null;
+    const chip = $('#workFeature');
+    if (chip) {
+      const labels = { search: '标准检索', homework: '习题解答' };
+      chip.textContent = tool && labels[tool] ? '当前功能：' + labels[tool] + ' ×' : '未选择功能';
+      chip.title = tool ? '点击退出当前功能，恢复通用工作模式' : '';
+      chip.style.cursor = tool ? 'pointer' : '';
+    }
+    if (!tool && modes.work && modes.work.input) {
+      const v = modes.work.input.value;
+      if (v === '请帮我检索相关标准：' || v === '请帮我解答这道题：') modes.work.input.value = '';
+    }
+  }
+  function protocolCitationPage(source) {
+    const page = source && source.pdf_page_start;
+    return source && source.citation_location !== 'document' && Number.isInteger(page) && page > 0 ? page : null;
+  }
+  function protocolCitationLabel(source) {
+    const page = protocolCitationPage(source);
+    if (page === null) return '同版本 PDF';
+    const formatted = 'PDF 第 ' + page + ' 页';
+    if (source.citation_location === 'clause') return '条款起始页（' + formatted + '）';
+    if (source.citation_location === 'figure') return '图示所在页（' + formatted + '）';
+    return formatted;
+  }
+  function protocolCitationHref(source) {
+    if (!source || !source.spec || !source.version || !source.url) return null;
+    const spec = /^3GPP TS (\d{2})\.(\d{3})$/.exec(source.spec);
+    const version = /^(\d{1,2})\.(\d{1,2})\.(\d{1,2})$/.exec(source.version);
+    if (!spec || !version || Number(version[1]) !== Number(source.release)) return null;
+    try {
+      const url = new URL(source.url);
+      const number = '1' + spec[1] + spec[2];
+      const series = number.slice(0, 4);
+      const parts = version.slice(1).map(part => part.padStart(2, '0'));
+      const pattern = new RegExp('^/deliver/etsi_ts/' + series + '00_' + series + '99/' + number + '/' + parts.join('\\.') + '_\\d+/ts_' + number + 'v' + parts.join('') + 'p\\.pdf$');
+      if (url.origin !== 'https://www.etsi.org' || url.username || url.password || url.search || url.hash || !pattern.test(url.pathname)) return null;
+      const page = protocolCitationPage(source);
+      if (page !== null) url.hash = 'page=' + page;
+      return url.href;
+    } catch (_) {
+      return null;
+    }
+  }
+  function renderProtocolCitations(container, citations) {
+    if (!container) return;
+    container.innerHTML = '';
+    if (!Array.isArray(citations) || !citations.length) {
+      container.style.display = 'none';
+      return;
+    }
+    container.style.display = '';
+    const title = document.createElement('div');
+    title.style.fontWeight = '600';
+    title.textContent = '原文引用：';
+    container.appendChild(title);
+    citations.forEach(source => {
+      const item = document.createElement('div');
+      const parts = [source.marker ? '[' + source.marker + ']' : '', source.spec || '', source.version ? 'v' + source.version : '', source.clause ? 'Clause ' + source.clause : ''].filter(Boolean);
+      const prefix = document.createElement('span');
+      prefix.textContent = parts.join(' ') + ' · ';
+      item.appendChild(prefix);
+      const href = protocolCitationHref(source);
+      if (href) {
+        const link = document.createElement('a');
+        link.href = href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.className = 'protocol-pdf-link';
+        link.textContent = protocolCitationLabel(source);
+        item.appendChild(link);
+      } else {
+        const plain = document.createElement('span');
+        plain.textContent = protocolCitationLabel(source);
+        item.appendChild(plain);
+      }
+      container.appendChild(item);
+    });
+  }
+  function protocolErrorText(item) {
+    if (!item) return '标准检索失败，请稍后重试。';
+    if (item.error_kind === 'scope_unavailable') return '未在当前协议库中找到所请求的 3GPP 规范或版本范围。';
+    if (item.error_kind === 'billing') return '检索或重排服务余额不足，请检查 DashScope 计费状态。';
+    if (item.error_kind === 'credential') return '自定义模型缺少可用 API Key，请重新配置后重试。';
+    if (item.status === 'canceled') return '已取消本次标准检索。';
+    if (item.status === 'generation_interrupted') return '回答生成中断，请稍后重试。';
+    return '标准检索失败，请稍后重试。';
+  }
   function formatBytes(bytes) {
     if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
     const units = ['B', 'KB', 'MB', 'GB'];
@@ -802,7 +899,13 @@
     const bubble = document.createElement('div');
     bubble.className = 'message-bubble';
     if (message.role === 'assistant' && options.thinking) bubble.classList.add('thinking');
-    bubble.innerHTML = renderText(message.content || '');
+    const bodyEl = document.createElement('div');
+    bodyEl.innerHTML = renderText(message.content || '');
+    bubble.appendChild(bodyEl);
+    const citationsEl = document.createElement('div');
+    citationsEl.className = 'protocol-citations';
+    renderProtocolCitations(citationsEl, message.citations || []);
+    bubble.appendChild(citationsEl);
     content.appendChild(bubble);
     const time = document.createElement('div');
     time.className = 'message-time';
@@ -812,7 +915,10 @@
     row.appendChild(content);
     container.appendChild(row);
     container.classList.add('has-messages');
-    return { row, bubble, status, time };
+    return {
+      row, bubble, body: bodyEl, citationsEl, status, time,
+      setCitations: list => renderProtocolCitations(citationsEl, list)
+    };
   }
   function renderMode(mode) {
     const cfg = modes[mode];
@@ -1067,7 +1173,8 @@
         const rows = await res.json();
         conv.messages = rows.map(item => ({
           role: item.role,
-          content: item.content,
+          content: stripProtocolMarkers(item.content),
+          citations: Array.isArray(item.citations) ? item.citations : [],
           time: Date.parse(item.created_at) || now()
         }));
         conv.serverMessageCount = conv.messages.length;
@@ -1214,6 +1321,7 @@
     $('.main-scroll').scrollTop = 0;
   }
   function startNewConversation(mode, projectId = null) {
+    if (mode === 'work') setWorkTool(null);
     show(mode);
     const existing = activeConversation(mode);
     if (existing && existing.messages.length === 0 && (existing.projectId || null) === projectId) {
@@ -1407,7 +1515,7 @@
     let answer = '';
     let finished = false;
     const seconds = () => ((performance.now() - startedAt) / 1000).toFixed(1);
-    const setStatus = label => { live.status.innerHTML = label + ' · <span class="elapsed">' + seconds() + 's</span>'; };
+    const setStatus = label => { live.status.innerHTML = escapeHtml(label) + ' · <span class="elapsed">' + seconds() + 's</span>'; };
     const timer = setInterval(() => setStatus(answer ? '正在回复' : '思考中'), 100);
     const finish = label => {
       if (finished) return;
@@ -1415,6 +1523,33 @@
       clearInterval(timer);
       setStatus(label);
       live.time.textContent = formatTime(now());
+    };
+    const actionWrap = document.createElement('div');
+    actionWrap.style.marginTop = '6px';
+    actionWrap.style.display = 'none';
+    live.bubble.appendChild(actionWrap);
+    let protocolRequestId = null;
+    let protocolSeq = 0;
+    let streamAbort = null;
+    let userCanceled = false;
+    const clearAction = () => { actionWrap.innerHTML = ''; actionWrap.style.display = 'none'; };
+    const showCancelAction = reqId => {
+      actionWrap.innerHTML = '';
+      actionWrap.style.display = '';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '停止检索';
+      btn.style.cssText = 'font-size:12px;padding:3px 10px;border-radius:6px;border:1px solid var(--line);background:var(--surface2);cursor:pointer;';
+      btn.addEventListener('click', () => {
+        userCanceled = true;
+        btn.disabled = true;
+        btn.textContent = '正在停止…';
+        fetch(API + '/chat/protocol/' + reqId + '/cancel', {
+          method: 'POST', headers: { Authorization: 'Bearer ' + state.token }
+        }).catch(() => {});
+        if (streamAbort) streamAbort.abort();
+      });
+      actionWrap.appendChild(btn);
     };
     cfg.messages.scrollTop = cfg.messages.scrollHeight;
     try {
@@ -1424,20 +1559,93 @@
       const attachmentIds = (state.attachments[mode] || []).map(file => file.id).filter(Boolean);
       const fileIds = [...new Set([...projectFileIds, ...attachmentIds])];
       const apiConfig = loadJSON('wa_api_config_v1', {});
+      let effectiveTool = mode === 'work' ? state.workTool : null;
+      let cleanMessage = text;
+      if (mode === 'work' && /^请帮我检索相关标准[:：]\s*/.test(cleanMessage)) {
+        effectiveTool = 'search';
+        cleanMessage = cleanMessage.replace(/^请帮我检索相关标准[:：]\s*/, '').trim() || text;
+      }
       const payload = {
         session_id: conv.sessionId,
-        message: text,
+        message: cleanMessage,
         mode: mode === 'work' ? 'work' : 'talk',
-        tool: mode === 'work' ? state.workTool : null,
+        tool: effectiveTool,
         file_ids: fileIds,
         model: apiConfig.model || null,
         api_base_url: apiConfig.api_base_url || null,
         api_key: apiConfig.api_key || null
       };
+      const consumeStream = async response => {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let localCitations = [];
+        let localDone = null;
+        const handleLine = line => {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) return;
+          const raw = trimmed.slice(5).trim();
+          if (!raw) return;
+          try {
+            const item = JSON.parse(raw);
+            if (item.request_id && !protocolRequestId) {
+              protocolRequestId = item.request_id;
+              showCancelAction(protocolRequestId);
+            }
+            if (typeof item.seq === 'number') protocolSeq = item.seq;
+            if (item.reset) {
+              answer = '';
+              live.body.innerHTML = '';
+            }
+            if (item.tool) {
+              const phase = item.tool.phase === 'start' ? '正在执行工具：' : '工具完成：';
+              setStatus(phase + (item.tool.name || ''));
+            }
+            if (item.token) {
+              answer += item.token;
+              live.bubble.classList.remove('thinking');
+              live.body.innerHTML = renderText(answer);
+              setStatus('正在回复');
+              live.bubble.scrollIntoView({ block: 'end', behavior: 'smooth' });
+            }
+            if (item.done && Array.isArray(item.citations)) {
+              localCitations = item.citations;
+              live.setCitations(localCitations);
+            }
+            if (item.done && item.status) {
+              localDone = item;
+              if (item.answer && !answer) {
+                answer = item.answer;
+                live.bubble.classList.remove('thinking');
+                live.body.innerHTML = renderText(answer);
+              }
+            }
+            if (item.error) {
+              answer += (answer ? '\n\n' : '') + '⚠️ ' + item.error;
+              live.bubble.classList.remove('thinking');
+              live.body.innerHTML = renderText(answer);
+              finish('回复失败');
+            }
+          } catch (_) {}
+        };
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          lines.forEach(handleLine);
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) buffer.split('\n').forEach(handleLine);
+        return { citations: localCitations, protocolDone: localDone };
+      };
+      streamAbort = new AbortController();
       let res = await fetch(API + '/chat/stream', {
         method: 'POST',
         headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: streamAbort.signal
       });
       if (res.status === 401 || res.status === 404) {
         if (res.status === 401) await ensureToken(true);
@@ -1448,70 +1656,90 @@
         if (state.active[mode] === oldId) state.active[mode] = newSession;
         saveState();
         payload.session_id = conv.sessionId;
+        streamAbort = new AbortController();
         res = await fetch(API + '/chat/stream', {
           method: 'POST',
           headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
+          signal: streamAbort.signal
         });
       }
       if (!res.ok || !res.body) throw new Error('对话接口不可用');
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith('data:')) continue;
-          const payload = trimmed.slice(5).trim();
-          if (!payload) continue;
-          try {
-            const item = JSON.parse(payload);
-            if (item.tool) {
-              // 工作模式：显示后端工具执行进度
-              const phase = item.tool.phase === 'start' ? '正在执行工具：' : '工具完成：';
-              setStatus(phase + (item.tool.name || ''));
-            }
-            if (item.token) {
-              answer += item.token;
-              live.bubble.classList.remove('thinking');
-              live.bubble.innerHTML = renderText(answer);
-              setStatus('正在回复');
-              live.bubble.scrollIntoView({ block: 'end', behavior: 'smooth' });
-            }
-            if (item.error) {
-              answer += (answer ? '\n\n' : '') + '⚠️ ' + item.error;
-              live.bubble.classList.remove('thinking');
-              live.bubble.innerHTML = renderText(answer);
-              finish('回复失败');
-            }
-          } catch (_) {}
+      let { citations, protocolDone } = await consumeStream(res);
+      clearAction();
+      const applyFinalState = (finalCitations, finalDone) => {
+        if (finalDone && finalDone.status !== 'complete') {
+          live.bubble.classList.remove('thinking');
+          const notice = '⚠️ ' + protocolErrorText(finalDone);
+          live.body.innerHTML = renderText(answer ? answer + '\n\n' + notice : notice);
+          finish(finalDone.status === 'canceled' ? '已取消' : '检索未完成');
+          if (finalDone.retryable && protocolRequestId) {
+            actionWrap.innerHTML = '';
+            actionWrap.style.display = '';
+            const retryBtn = document.createElement('button');
+            retryBtn.type = 'button';
+            retryBtn.textContent = '继续 / 重试';
+            retryBtn.style.cssText = 'font-size:12px;padding:3px 10px;border-radius:6px;border:1px solid var(--line);background:var(--surface2);cursor:pointer;';
+            retryBtn.addEventListener('click', async () => {
+              retryBtn.disabled = true;
+              retryBtn.textContent = '正在续跑…';
+              try {
+                userCanceled = false;
+                streamAbort = new AbortController();
+                const resumeRes = await fetch(API + '/chat/protocol/' + protocolRequestId + '/resume', {
+                  method: 'POST',
+                  headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ after: protocolSeq, retry: true, api_key: apiConfig.api_key || null }),
+                  signal: streamAbort.signal
+                });
+                if (!resumeRes.ok || !resumeRes.body) throw new Error('续跑失败');
+                finished = false;
+                showCancelAction(protocolRequestId);
+                const resumed = await consumeStream(resumeRes);
+                clearAction();
+                applyFinalState(resumed.citations, resumed.protocolDone);
+              } catch (resumeErr) {
+                clearAction();
+                if (userCanceled || (resumeErr && resumeErr.name === 'AbortError')) {
+                  live.bubble.classList.remove('thinking');
+                  live.body.innerHTML = renderText(answer ? answer + '\n\n⚠️ 已取消本次标准检索。' : '⚠️ 已取消本次标准检索。');
+                  finish('已取消');
+                } else {
+                  retryBtn.disabled = false;
+                  retryBtn.textContent = '继续 / 重试';
+                }
+              }
+            });
+            actionWrap.appendChild(retryBtn);
+          }
+        } else if (answer) {
+          const assistantMessage = { role: 'assistant', content: answer, citations: finalCitations, time: now() };
+          conv.messages.push(assistantMessage);
+          conv.updatedAt = assistantMessage.time;
+          saveState();
+          live.time.textContent = formatTime(assistantMessage.time);
+          finish('思考已完成');
+          renderHistory(mode);
+          renderProjects();
+          clearAttachments(mode);
+        } else {
+          live.bubble.classList.remove('thinking');
+          live.body.innerHTML = '⚠️ 未收到回复，请稍后重试。';
+          finish('未收到回复');
         }
-      }
-      if (answer) {
-        const assistantMessage = { role: 'assistant', content: answer, time: now() };
-        conv.messages.push(assistantMessage);
-        conv.updatedAt = assistantMessage.time;
-        saveState();
-        live.time.textContent = formatTime(assistantMessage.time);
-        finish('思考已完成');
-        renderHistory(mode);
-        renderProjects();
-        clearAttachments(mode);
-      } else {
-        live.bubble.classList.remove('thinking');
-        live.bubble.innerHTML = '⚠️ 未收到回复，请稍后重试。';
-        finish('未收到回复');
-      }
+      };
+      applyFinalState(citations, protocolDone);
     } catch (error) {
-      console.error(error);
+      clearAction();
       live.bubble.classList.remove('thinking');
-      live.bubble.innerHTML = '⚠️ 对话服务暂时不可用，请稍后重试。';
-      finish('回复失败');
+      if (userCanceled || (error && error.name === 'AbortError')) {
+        live.body.innerHTML = renderText(answer ? answer + '\n\n⚠️ 已取消本次标准检索。' : '⚠️ 已取消本次标准检索。');
+        finish('已取消');
+      } else {
+        console.error(error);
+        live.body.innerHTML = '⚠️ 对话服务暂时不可用，请稍后重试。';
+        finish('回复失败');
+      }
     } finally {
       clearInterval(timer);
       cfg.send.disabled = false;
@@ -1529,12 +1757,15 @@
   }));
   $$('[data-function]').forEach(el => el.addEventListener('click', () => {
     show('work');
-    const chip = $('#workFeature');
-    if (chip) chip.textContent = '当前功能：' + el.dataset.function;
+    setWorkTool({ '习题解答': 'homework', '标准检索': 'search' }[el.dataset.function] || null);
     const input = modes.work.input;
     input.value = { '习题解答': '请帮我解答这道题：', '标准检索': '请帮我检索相关标准：' }[el.dataset.function] || '';
     input.focus();
   }));
+  const workFeatureChip = $('#workFeature');
+  if (workFeatureChip) workFeatureChip.addEventListener('click', () => {
+    if (state.workTool) setWorkTool(null);
+  });
   $$('#view-chat .prompt').forEach(button => button.addEventListener('click', () => {
     modes.chat.input.value = button.textContent.trim();
     sendMessage('chat');
@@ -1674,6 +1905,7 @@
     state.projects = [];
     state.attachments = { chat: [], work: [] };
     state.sessionModes = {};
+    setWorkTool(null);
     localStorage.removeItem(CONV_KEY);
     localStorage.removeItem(ACTIVE_KEY);
     localStorage.removeItem(PROJECT_KEY);
