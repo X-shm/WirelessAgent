@@ -105,3 +105,20 @@ def requested_protocol_scope(query):
             editions, _ = _editions(query, match.start(), None, allow_bare=True)
             excluded.extend({**item, "exclude": True} for item in editions)
     return excluded
+
+
+def mentioned_protocol_specs(query):
+    """Return distinct non-excluded 3GPP TS identifiers mentioned in the query, in order."""
+    excluded_specs = {
+        selector["spec"]
+        for selector in requested_protocol_scope(query)
+        if selector.get("exclude") and selector.get("spec")
+    }
+    specs = []
+    for match in _SPEC.finditer(query):
+        if _EXCLUDE_BEFORE.search(query[:match.start()]):
+            continue
+        spec = "3GPP TS " + match[1].replace("．", ".")
+        if spec not in excluded_specs and spec not in specs:
+            specs.append(spec)
+    return specs

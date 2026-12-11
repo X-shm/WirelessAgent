@@ -28,11 +28,31 @@ else:
     digest_router = None
 
 
+async def _ensure_columns() -> None:
+    """create_all 不会给已有表补列；对运行必需的空缺列做自愈。"""
+    from sqlalchemy import text
+
+    async with engine.connect() as conn:
+        try:
+            await conn.execute(text("SELECT tool_calls FROM messages WHERE 1=0"))
+        except Exception:
+            await conn.rollback()
+            try:
+                async with engine.begin() as alter:
+                    await alter.execute(text("ALTER TABLE messages ADD COLUMN tool_calls JSON"))
+            except Exception:
+                pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: create tables (dev convenience; production uses Alembic migrations)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    try:
+        await _ensure_columns()
+    except Exception:
+        pass
     maintenance = asyncio.create_task(maintain_protocol_runs())
     try:
         yield

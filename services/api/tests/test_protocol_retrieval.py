@@ -5,7 +5,9 @@ from unittest.mock import Mock
 import httpx
 
 from services.api.app.services import protocol_index, protocol_retrieval as retrieval
-from services.api.app.services.protocol_scope import ProtocolScopeUnavailable, requested_protocol_scope
+from services.api.app.services.protocol_scope import (
+    ProtocolScopeUnavailable, mentioned_protocol_specs, requested_protocol_scope,
+)
 
 
 class ProtocolScopeTests(unittest.TestCase):
@@ -205,3 +207,156 @@ class ProtocolRetrievalTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ProtocolScopeUnavailable):
                 await self.retriever.search("Use only TS 23.501, not TS 23.501.", http, "test-key")
         self.collection.query.assert_not_called()
+
+    def test_mentioned_protocol_specs_excludes_negated_specs(self):
+        self.assertEqual(mentioned_protocol_specs("Explain network slicing in 3GPP TS 23.501."), ["3GPP TS 23.501"])
+        self.assertEqual(mentioned_protocol_specs("Explain TS 23.501, not TS 38.300."), ["3GPP TS 23.501"])
+        self.assertEqual(mentioned_protocol_specs("Explain TS 23.501, excluding TS 23.502 and TS 29.502."), ["3GPP TS 23.501"])
+        self.assertEqual(mentioned_protocol_specs("Exclude Release 18 of TS 23.502."), [])
+        self.assertEqual(mentioned_protocol_specs("How does charging work in 5G?"), [])
+
+    async def test_soft_mentioned_spec_promotes_primary_evidence_into_top_5(self):
+        self.use_multiple_protocols()
+        other_ids = self.ids[:20]
+        target_ids = self.ids[40:60]
+        fused_pool = other_ids[:15] + target_ids[:10]
+        self.collection.query.return_value = {
+            "ids": [fused_pool + self.ids[20:45]],
+            "distances": [[rank / 100 for rank in range(50)]],
+        }
+
+        def rerank_with_ts23501_at_rank_6(request):
+            body = json.loads(request.content)
+            if str(request.url) == protocol_index.EMBEDDINGS_URL:
+                return httpx.Response(200, json={"model": protocol_index.MODEL, "data": [
+                    {"index": 0, "embedding": [1.0] + [0.0] * (protocol_index.DIMENSION - 1)},
+                ]})
+            docs = body["input"]["documents"]
+            fused_ids = [self.ids[self.documents.index(doc)] for doc in docs]
+            priority_scores = {
+                other_ids[0]: 0.98, target_ids[0]: 0.86, other_ids[1]: 0.82, other_ids[2]: 0.80,
+                target_ids[1]: 0.78, target_ids[2]: 0.77, other_ids[3]: 0.76, target_ids[3]: 0.75,
+            }
+            results = [
+                {"index": idx, "relevance_score": priority_scores.get(cid, 0.1 + idx * 0.001)}
+                for idx, cid in enumerate(fused_ids)
+            ]
+            return httpx.Response(200, json={"output": {"results": results}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(rerank_with_ts23501_at_rank_6)) as http:
+            result = await self.retriever.search("Explain network slicing in 3GPP TS 23.501.", http, "test-key")
+
+        self.assertIsNone(self.collection.query.call_args.kwargs["where"])
+        self.assertEqual(result["preferred_specs"], ["3GPP TS 23.501"])
+        self.assertEqual(
+            [row["chunk_id"] for row in result["evidence"]],
+            [target_ids[0], target_ids[1], target_ids[2], target_ids[3], other_ids[0]],
+        )
+
+    async def test_same_spec_version_comparison_pairs_clauses_and_pulls_next_page_continuation(self):
+        self.use_multiple_protocols()
+        r17_base = {"spec": "3GPP TS 29.512", "release": 17, "version": "17.6.0", "document_id": "TS29512-V17.6.0"}
+        r19_base = {"spec": "3GPP TS 29.512", "release": 19, "version": "19.7.0", "document_id": "TS29512-V19.7.0"}
+        self.metadatas[0] = {**r17_base, "clause": "A.2", "pdf_page_start": 206, "pdf_page_end": 241}
+        self.metadatas[1] = {**r17_base, "clause": "A.2", "pdf_page_start": 206, "pdf_page_end": 241}
+        self.metadatas[2] = {**r17_base, "clause": "4.2.2.5", "pdf_page_start": 35, "pdf_page_end": 35}
+        self.metadatas[3] = {**r17_base, "clause": "4.2.2.6", "pdf_page_start": 35, "pdf_page_end": 36}
+        self.metadatas[20] = {**r19_base, "clause": "A.2", "pdf_page_start": 262, "pdf_page_end": 262}
+        self.metadatas[21] = {**r19_base, "clause": "A.2", "pdf_page_start": 263, "pdf_page_end": 263}
+        self.metadatas[22] = {**r19_base, "clause": "4.2.2.5", "pdf_page_start": 39, "pdf_page_end": 39}
+        self.metadatas[23] = {**r19_base, "clause": "4.2.2.6", "pdf_page_start": 40, "pdf_page_end": 40}
+        self.retriever = retrieval.ProtocolRetriever(self.collection)
+
+        candidate_pool = ["chunk-00", "chunk-20", "chunk-23", "chunk-22"] + self.ids[4:20] + self.ids[24:40]
+        self.collection.query.return_value = {
+            "ids": [candidate_pool],
+            "distances": [[rank / 100 for rank in range(len(candidate_pool))]],
+        }
+
+        def rerank_asymmetric(request):
+            body = json.loads(request.content)
+            if str(request.url) == protocol_index.EMBEDDINGS_URL:
+                return httpx.Response(200, json={"model": protocol_index.MODEL, "data": [
+                    {"index": 0, "embedding": [1.0] + [0.0] * (protocol_index.DIMENSION - 1)},
+                ]})
+            docs = body["input"]["documents"]
+            fused_ids = [self.ids[self.documents.index(doc)] for doc in docs]
+            scores = {"chunk-00": 0.90, "chunk-20": 0.85, "chunk-23": 0.80, "chunk-22": 0.75}
+            results = [
+                {"index": idx, "relevance_score": scores.get(cid, 0.1 + idx * 0.001)}
+                for idx, cid in enumerate(fused_ids)
+            ]
+            return httpx.Response(200, json={"output": {"results": results}})
+
+        query = "Compare TS 29.512 v17.6.0 and v19.7.0 for Npcf_SMPolicyControl_Create."
+        async with httpx.AsyncClient(transport=httpx.MockTransport(rerank_asymmetric)) as http:
+            result = await self.retriever.search(query, http, "test-key")
+
+        self.assertEqual(
+            [row["chunk_id"] for row in result["evidence"]],
+            ["chunk-00", "chunk-20", "chunk-21", "chunk-03", "chunk-23", "chunk-02", "chunk-22"],
+        )
+
+    async def test_top_chunk_at_clause_position_one_prepends_opening_chunk(self):
+        self.use_multiple_protocols()
+        base_meta = {"spec": "3GPP TS 23.502", "release": 19, "version": "19.9.0", "document_id": "TS23502-V19.9.0"}
+        self.metadatas[40] = {**base_meta, "clause": "4.3.2.2.1", "content_type": "prose", "pdf_page_start": 130, "pdf_page_end": 132}
+        self.metadatas[41] = {**base_meta, "clause": "4.3.2.2.1", "content_type": "prose", "pdf_page_start": 132, "pdf_page_end": 133}
+        self.metadatas[42] = {**base_meta, "clause": "4.3.2.1", "content_type": "prose", "pdf_page_start": 129, "pdf_page_end": 129}
+        self.metadatas[43] = {**base_meta, "clause": "4.3.2.1", "content_type": "prose", "pdf_page_start": 130, "pdf_page_end": 130}
+        self.metadatas[44] = {**base_meta, "clause": "4.3.2.2.1", "content_type": "normative_requirement", "pdf_page_start": 135, "pdf_page_end": 135}
+        self.retriever = retrieval.ProtocolRetriever(self.collection)
+
+        pool = ["chunk-41", "chunk-42", "chunk-43", "chunk-44", "chunk-00"] + [c for c in self.ids if c not in {"chunk-40", "chunk-41", "chunk-42", "chunk-43", "chunk-44", "chunk-00"}][:45]
+        self.collection.query.return_value = {"ids": [pool], "distances": [[i / 100 for i in range(len(pool))]]}
+
+        def rerank_q4(request):
+            body = json.loads(request.content)
+            if str(request.url) == protocol_index.EMBEDDINGS_URL:
+                return httpx.Response(200, json={"model": protocol_index.MODEL, "data": [
+                    {"index": 0, "embedding": [1.0] + [0.0] * (protocol_index.DIMENSION - 1)},
+                ]})
+            docs = body["input"]["documents"]
+            fused_ids = [self.ids[self.documents.index(doc)] for doc in docs]
+            scores = {"chunk-41": 0.95, "chunk-42": 0.90, "chunk-43": 0.88, "chunk-44": 0.85, "chunk-00": 0.87}
+            results = [{"index": i, "relevance_score": scores.get(cid, 0.1 + i * 0.001)} for i, cid in enumerate(fused_ids)]
+            return httpx.Response(200, json={"output": {"results": results}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(rerank_q4)) as http:
+            result = await self.retriever.search("Explain PDU session establishment in 3GPP TS 23.502.", http, "test-key")
+
+        self.assertEqual(
+            [row["chunk_id"] for row in result["evidence"]],
+            ["chunk-40", "chunk-41", "chunk-42", "chunk-43", "chunk-44"],
+        )
+
+    async def test_broad_overview_query_injects_architecture_candidates_into_rrf(self):
+        self.documents[59] = "5G common charging architecture and framework overview."
+        self.metadatas[59] = {
+            "document_id": "TS32240-V19.5.0", "spec": "3GPP TS 32.240", "release": 19,
+            "version": "19.5.0", "clause": "4", "content_type": "architecture",
+        }
+        self.retriever = retrieval.ProtocolRetriever(self.collection)
+        self.collection.query.return_value = {
+            "ids": [self.ids[:50]], "distances": [[i / 100 for i in range(50)]],
+        }
+
+        def rerank_boost_arch(request):
+            body = json.loads(request.content)
+            if str(request.url) == protocol_index.EMBEDDINGS_URL:
+                return httpx.Response(200, json={"model": protocol_index.MODEL, "data": [
+                    {"index": 0, "embedding": [1.0] + [0.0] * (protocol_index.DIMENSION - 1)},
+                ]})
+            docs = body["input"]["documents"]
+            results = [
+                {"index": i, "relevance_score": 0.99 if "charging architecture" in doc else 0.1 + i * 0.001}
+                for i, doc in enumerate(docs)
+            ]
+            return httpx.Response(200, json={"output": {"results": results}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(rerank_boost_arch)) as http:
+            result = await self.retriever.search("How does charging work in 5G?", http, "test-key")
+
+        self.assertEqual(len(result["trace"]["rrf"]), 25)
+        self.assertIn("chunk-59", [row["chunk_id"] for row in result["trace"]["rrf"]])
+        self.assertEqual(result["evidence"][0]["chunk_id"], "chunk-59")

@@ -634,3 +634,26 @@ def test_protocol_gateway_detects_eof_after_partial_tokens(monkeypatch):
             await anext(stream)
 
     asyncio.run(verify())
+
+
+def test_protocol_citations_include_section_path_in_prompt_only():
+    from app.services.protocol_chat import ProtocolCitations
+
+    evidence = [{
+        "chunk_id": "ddn-1",
+        "text": "When receiving the report, the PCF shall notify the AMF.",
+        "metadata": {
+            "document_id": "TS29512-V19.7.0", "spec": "3GPP TS 29.512", "release": 19,
+            "version": "19.7.0", "clause": "4.2.4.27", "pdf_page_start": 99,
+            "section_path": "4.2.4 Update > 4.2.4.27 DDN event notification",
+            "official_url": REL19,
+        },
+    }]
+    renderer = ProtocolCitations(evidence)
+    assert "4.2.4.27 DDN event notification" in renderer.prompt
+    assert "不要凭记忆补全全称" in renderer.prompt
+    assert "不要把特定子条款或事件场景" in renderer.prompt
+    assert renderer.consume("See [S1].") == "See 〔S1〕."
+    _, citations = renderer.finish()
+    assert len(citations) == 1
+    assert "section_path" not in citations[0]
