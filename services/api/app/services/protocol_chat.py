@@ -3,7 +3,7 @@
 import json
 import logging
 import re
-from functools import lru_cache
+from functools import lru_cache, partial
 from threading import Lock
 
 import httpx
@@ -14,6 +14,7 @@ from app.services.chroma_service import chroma
 from app.services.openclaw_client import openclaw
 from app.services.protocol_index import official_protocol_url, open_protocol_index, published_collection_name
 from app.services.protocol_retrieval import ProtocolRetriever, _run_once
+from app.services.protocol_router import classify_protocol_intent
 
 logger = logging.getLogger(__name__)
 
@@ -75,13 +76,18 @@ async def rewrite_chinese_protocol_query(query: str, *, model=None, api_base_url
     return query
 
 
-async def retrieve_protocol_evidence(query: str, *, collection=None, scope_query=None, step=_run_once) -> dict:
+async def retrieve_protocol_evidence(
+    query: str, *, collection=None, scope_query=None, intent=None, step=_run_once,
+) -> dict:
     key = settings.dashscope_api_key.get_secret_value().strip()
     if not key:
         raise RuntimeError("DASHSCOPE_API_KEY is missing")
     retriever = await run_sync(_load_protocol_retriever, collection)
+    routed_intent = intent
+    if routed_intent is None:
+        routed_intent = await step("intent_router", partial(classify_protocol_intent, query))
     async with httpx.AsyncClient() as http:
-        return await retriever.search(query, http, key, scope_query=scope_query, step=step)
+        return await retriever.search(query, http, key, scope_query=scope_query, intent=routed_intent, step=step)
 
 
 async def load_protocol_passages(ids: list[str], *, collection=None) -> list[dict]:
