@@ -160,7 +160,8 @@ async def _prepare_prompt(run, key=None):
     explicit_specs = {s.get("spec") for s in requested_protocol_scope(raw_query) if not s.get("exclude") and s.get("spec")}
     sufficiency_note = ""
     insufficient_message = ""
-    if rerank_trace:
+    is_paired_comparison = len(evidence) > CONTEXT_TOP_K
+    if rerank_trace and not is_paired_comparison:
         verdict = needs_sufficiency_review(rerank_trace, evidence, explicit_single_spec=len(explicit_specs) == 1)
         if verdict == "insufficient":
             evidence = []
@@ -190,14 +191,17 @@ async def _prepare_prompt(run, key=None):
                 insufficient_message = INSUFFICIENT_MESSAGE
             elif judged.get("chunk_ids"):
                 try:
-                    evidence = await load_protocol_passages(judged["chunk_ids"], collection=indexed["collection"])
+                    loaded = await load_protocol_passages(judged["chunk_ids"], collection=indexed["collection"])
+                    if loaded:
+                        evidence = loaded
                 except Exception:
                     by_id = {row["chunk_id"]: row for row in evidence}
                     reordered = [by_id[cid] for cid in judged["chunk_ids"] if cid in by_id]
                     if reordered:
                         evidence = reordered
                 if judged.get("status") == "partial" and judged.get("gap_note"):
-                    sufficiency_note = f"\n\n注意：当前证据仅部分支持问题，请只回答有证据支撑的部分，并明确说明缺口（{judged['gap_note']}）。"
+                    clean_gap = " ".join(str(judged["gap_note"]).split())[:240]
+                    sufficiency_note = f"\n\n注意：当前证据仅部分支持问题，请只回答有证据支撑的部分，并明确说明缺口（{clean_gap}）。"
 
     renderer = ProtocolCitations(evidence)
     prompt = run.inputs["prompt"] + "\n\n" + files + renderer.prompt + sufficiency_note
