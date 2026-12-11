@@ -122,3 +122,41 @@ def mentioned_protocol_specs(query):
         if spec not in excluded_specs and spec not in specs:
             specs.append(spec)
     return specs
+
+
+def _format_selector(selector: dict) -> str:
+    parts = []
+    if selector.get("spec"):
+        parts.append(selector["spec"])
+    if selector.get("release") is not None:
+        parts.append(f"Rel-{selector['release']}")
+    if selector.get("version"):
+        parts.append(f"v{selector['version']}")
+    return " ".join(parts) or "指定范围"
+
+
+def format_scope_unavailable(scope: dict | None) -> str:
+    """Format a user-facing hint naming missing specs/versions and indexed alternatives."""
+    if not isinstance(scope, dict):
+        return "未在当前协议库中找到所请求的 3GPP 规范或版本范围。"
+    missing = scope.get("missing") or []
+    available = scope.get("available_versions") or {}
+    if not missing:
+        if not scope.get("document_ids"):
+            return "按当前排除条件过滤后，协议库中没有可用文档，请调整排除范围后重试。"
+        return "未在当前协议库中找到所请求的 3GPP 规范或版本范围。"
+
+    messages = []
+    for selector in missing:
+        label = _format_selector(selector)
+        spec = selector.get("spec")
+        versions = available.get(spec, []) if spec else []
+        if spec and versions:
+            messages.append(
+                f"当前协议库未收录 {label}。{spec} 当前已入库版本：{'、'.join(versions)}。请指定已入库版本后重新检索。"
+            )
+        elif spec:
+            messages.append(f"当前协议库未收录 {label}，当前没有 {spec} 的可用版本。")
+        else:
+            messages.append(f"当前协议库未收录 {label} 的可用文档。")
+    return " ".join(messages)

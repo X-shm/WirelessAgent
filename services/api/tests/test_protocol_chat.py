@@ -225,7 +225,10 @@ def test_embedding_billing_error_is_reported_without_retry(conversation, monkeyp
 
 def test_unavailable_protocol_scope_is_logged_without_generation(conversation, monkeypatch):
     selector = {"spec": "3GPP TS 29.512", "release": None, "version": "99.9.9"}
-    saved_scope = {"requested": [selector], "document_ids": [], "missing": [selector]}
+    saved_scope = {
+        "requested": [selector], "document_ids": [], "missing": [selector],
+        "available_versions": {"3GPP TS 29.512": ["Rel-17 v17.6.0", "Rel-19 v19.7.0"]},
+    }
 
     async def retrieve(query, *, collection, step):
         async def resolve():
@@ -238,6 +241,8 @@ def test_unavailable_protocol_scope_is_logged_without_generation(conversation, m
     monkeypatch.setattr(chat.openclaw, "chat_stream", generation)
     done = send(conversation, "Use only TS 29.512 v99.9.9.")[-1]
     assert (done["status"], done["stage"], done["error_kind"]) == ("search_failed", "scope", "scope_unavailable")
+    assert "3GPP TS 29.512 v99.9.9" in done["error_detail"]
+    assert "Rel-17 v17.6.0" in done["error_detail"] and "Rel-19 v19.7.0" in done["error_detail"]
     assert not done["retryable"]
     sample = conversation[0].portal.call(read_log, done["request_id"])
     assert sample["retrieval"]["scope"] == saved_scope
