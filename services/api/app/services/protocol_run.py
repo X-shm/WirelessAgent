@@ -17,10 +17,15 @@ from anyio.to_thread import run_sync
 from app.services.chroma_service import chroma
 from app.services.openclaw_client import openclaw
 from app.services.protocol_attachment import extract_protocol_attachment
-from app.services.protocol_chat import ProtocolCitations, retrieve_protocol_evidence, rewrite_chinese_protocol_query
+from app.services.protocol_chat import (
+    ProtocolCitations, load_protocol_passages, retrieve_protocol_evidence, rewrite_chinese_protocol_query,
+)
 from app.services.protocol_index import open_protocol_index
-from app.services.protocol_retrieval import ProtocolRerankError, retrieval_parameters
+from app.services.protocol_retrieval import CONTEXT_TOP_K, ProtocolRerankError, retrieval_parameters
 from app.services.protocol_scope import ProtocolScopeUnavailable, requested_protocol_scope
+from app.services.protocol_sufficiency import (
+    INSUFFICIENT_MESSAGE, JUDGE_CANDIDATE_LIMIT, judge_protocol_evidence, needs_sufficiency_review,
+)
 from app.services import protocol_run_store as store
 
 
@@ -149,16 +154,62 @@ async def _prepare_prompt(run, key=None):
         )
     else:
         result = await retrieve_protocol_evidence(raw_query, collection=indexed["collection"], step=make_step)
-    renderer = ProtocolCitations(result["evidence"])
-    prompt = run.inputs["prompt"] + "\n\n" + files + renderer.prompt
+
+    evidence = result["evidence"]
+    rerank_trace = (result.get("trace") or {}).get("rerank") or []
+    explicit_specs = {s.get("spec") for s in requested_protocol_scope(raw_query) if not s.get("exclude") and s.get("spec")}
+    sufficiency_note = ""
+    insufficient_message = ""
+    if rerank_trace:
+        verdict = needs_sufficiency_review(rerank_trace, evidence, explicit_single_spec=len(explicit_specs) == 1)
+        if verdict == "insufficient":
+            evidence = []
+            insufficient_message = INSUFFICIENT_MESSAGE
+        elif verdict == "review":
+            candidate_ids = [row["chunk_id"] for row in rerank_trace[:JUDGE_CANDIDATE_LIMIT]]
+
+            async def _judge():
+                try:
+                    candidates = await load_protocol_passages(candidate_ids, collection=indexed["collection"])
+                except Exception:
+                    candidates = evidence
+                allowed = {row["chunk_id"] for row in candidates}
+                return await judge_protocol_evidence(
+                    raw_query,
+                    candidates,
+                    allowed_ids=allowed,
+                    limit=min(CONTEXT_TOP_K, len(evidence) or CONTEXT_TOP_K),
+                    model=run.inputs.get("model"),
+                    api_base_url=run.inputs.get("base_url"),
+                    api_key=key,
+                )
+
+            judged = await make_step("sufficiency", _judge)
+            if judged.get("status") == "insufficient":
+                evidence = []
+                insufficient_message = INSUFFICIENT_MESSAGE
+            elif judged.get("chunk_ids"):
+                try:
+                    evidence = await load_protocol_passages(judged["chunk_ids"], collection=indexed["collection"])
+                except Exception:
+                    by_id = {row["chunk_id"]: row for row in evidence}
+                    reordered = [by_id[cid] for cid in judged["chunk_ids"] if cid in by_id]
+                    if reordered:
+                        evidence = reordered
+                if judged.get("status") == "partial" and judged.get("gap_note"):
+                    sufficiency_note = f"\n\n注意：当前证据仅部分支持问题，请只回答有证据支撑的部分，并明确说明缺口（{judged['gap_note']}）。"
+
+    renderer = ProtocolCitations(evidence)
+    prompt = run.inputs["prompt"] + "\n\n" + files + renderer.prompt + sufficiency_note
     input_bytes = len(prompt.encode()) + sum(len(message["content"].encode()) for message in run.inputs["messages"])
     if input_bytes > _CONTEXT_BYTES:
         raise StageError("context_limit")
     return {
-        "evidence": [{"chunk_id": row["chunk_id"], "metadata": row["metadata"]} for row in result["evidence"]],
+        "evidence": [{"chunk_id": row["chunk_id"], "metadata": row["metadata"]} for row in evidence],
         "prompt": prompt,
-        "context_chunk_ids": [row["chunk_id"] for row in result["evidence"]],
+        "context_chunk_ids": [row["chunk_id"] for row in evidence],
         "parameters": result["parameters"],
+        **({"insufficient_message": insufficient_message} if insufficient_message else {}),
     }
 
 
@@ -187,7 +238,7 @@ async def _answer(run, prepared, key):
 
         try:
             if not prepared["evidence"]:
-                buffer = "未检索到可用于回答的 3GPP 协议证据。"
+                buffer = prepared.get("insufficient_message") or "未检索到可用于回答的 3GPP 协议证据。"
             else:
                 await store.record_generation_dispatch(run, "dispatch_unknown")
                 stream = openclaw.chat_stream(
