@@ -383,3 +383,11 @@ class ProtocolRetrievalTests(unittest.IsolatedAsyncioTestCase):
         # If rerank picks the heading-only chunk #0, _select_evidence replaces it with body chunk #1.
         selected = self.retriever._select_evidence([(self.ids[0], 0.99), (self.ids[2], 0.5)], [])
         self.assertEqual(selected[0], self.ids[1])
+
+    async def test_clause_2_references_are_demoted_unless_explicitly_requested(self):
+        self.metadatas[0] = {**self.metadata, "clause": "2"}
+        self.metadatas[1] = {**self.metadata, "clause": "5.1"}
+        self.retriever = retrieval.ProtocolRetriever(self.collection)
+        ranking = [(self.ids[0], 0.99), (self.ids[1], 0.80)]
+        self.assertEqual(self.retriever._select_evidence(ranking, [], limit=1), [self.ids[1]])
+        self.assertEqual(self.retriever._select_evidence(ranking, [], limit=1, allow_references=True), [self.ids[0]])

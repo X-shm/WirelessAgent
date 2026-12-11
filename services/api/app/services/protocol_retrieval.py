@@ -27,6 +27,7 @@ TOKEN = re.compile(r"[^\W_]+(?:[./_-][^\W_]+)*")
 _CHUNK_SEQ = re.compile(r":(\d+)(?::step-\d+-\d+)?$")
 _CLAUSE_REF = re.compile(r"\b\d+\.\d+")
 _API_NAME = re.compile(r"\bN[a-z]{2,5}_[A-Za-z0-9_]+")
+_REFERENCES_QUERY = re.compile(r"(?:\breferences?\b|\bclause\s*2\b|参考文献|第\s*2\s*章)", re.I)
 _OVERVIEW_QUERY = re.compile(
     r"(?:\b(?:how\s+does|how\s+do|what\s+is|what\s+are|explain|overview|describe)\b|如何|怎么(?:工作|实现)|什么是|原理|概述|介绍|检索|查(?:一下|下)|了解)",
     re.I,
@@ -360,7 +361,7 @@ class ProtocolRetriever:
                 return neighbor
         return None
 
-    def _select_evidence(self, reranked, preferred_specs, document_ids=(), limit=CONTEXT_TOP_K):
+    def _select_evidence(self, reranked, preferred_specs, document_ids=(), limit=CONTEXT_TOP_K, *, allow_references=False):
         paired = self._select_comparison_evidence(reranked, document_ids)
         if paired:
             return paired
@@ -372,6 +373,11 @@ class ProtocolRetriever:
                 expanded.append((resolved, score))
                 seen.add(resolved)
         pool = expanded if len(expanded) >= min(limit, len(reranked)) else reranked
+        if not allow_references:
+            non_ref = [item for item in pool if self.chunk_clauses.get(item[0]) != "2"]
+            ref = [item for item in pool if self.chunk_clauses.get(item[0]) == "2"]
+            if non_ref:
+                pool = non_ref + ref
         if not preferred_specs:
             selected = [chunk_id for chunk_id, _ in pool[:limit]]
         else:
@@ -440,7 +446,8 @@ class ProtocolRetriever:
 
         reranked = await step("rerank", rerank, remote=True)
         result["trace"]["rerank"] = _trace(reranked)
-        ids = self._select_evidence(reranked, preferred_specs, document_ids)
+        allow_references = bool(_REFERENCES_QUERY.search(scope_source) or _REFERENCES_QUERY.search(query))
+        ids = self._select_evidence(reranked, preferred_specs, document_ids, allow_references=allow_references)
         passages = await step("evidence", partial(run_sync, self._passages, ids, document_ids))
         result["evidence"] = [passages[chunk_id] for chunk_id in ids]
         if preferred_specs:
