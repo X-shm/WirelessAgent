@@ -42,7 +42,7 @@ if [[ ! -x "${BACKEND_PYTHON}" ]]; then
 fi
 (
   cd "${BASE}/backend"
-  PYTHONPATH="${RELEASE}/services/api" "${BACKEND_PYTHON}" -m app.services.protocol_preflight \
+  PYTHONSAFEPATH=1 PYTHONPATH="${RELEASE}/services/api" "${BACKEND_PYTHON}" -m app.services.protocol_preflight \
     --service-pid "$(systemctl show wireless-agent --property=MainPID --value)"
 )
 

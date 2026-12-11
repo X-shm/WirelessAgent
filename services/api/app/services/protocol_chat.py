@@ -1,6 +1,7 @@
 """Prepare protocol evidence and render only citations available in this turn."""
 
 import json
+import logging
 import re
 from functools import lru_cache
 from threading import Lock
@@ -11,8 +12,10 @@ from anyio.to_thread import run_sync
 from app.config import settings
 from app.services.chroma_service import chroma
 from app.services.openclaw_client import openclaw
-from app.services.protocol_index import official_protocol_url, open_protocol_index
+from app.services.protocol_index import official_protocol_url, open_protocol_index, published_collection_name
 from app.services.protocol_retrieval import ProtocolRetriever, _run_once
+
+logger = logging.getLogger(__name__)
 
 
 _MARKER = re.compile(r"\[(S[0-9]+)\]")
@@ -34,9 +37,20 @@ def _protocol_retriever(name):
     return ProtocolRetriever(open_protocol_index(chroma.client, name))
 
 
-def _load_protocol_retriever(name):
+def _load_protocol_retriever(name=None):
     with _index_lock:
-        return _protocol_retriever(name)
+        resolved = name or published_collection_name(chroma.client)
+        return _protocol_retriever(resolved)
+
+
+async def warm_protocol_retriever() -> bool:
+    """Warm the active published protocol index and BM25 in a background thread."""
+    try:
+        await run_sync(_load_protocol_retriever, None)
+        return True
+    except Exception as error:
+        logger.info("Protocol retriever warmup skipped (%s)", type(error).__name__)
+        return False
 
 
 async def rewrite_chinese_protocol_query(query: str, *, model=None, api_base_url=None, api_key=None) -> str:
