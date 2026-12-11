@@ -15,6 +15,7 @@ from app.database import engine
 from app.models.base import Base
 from app.routes import auth, chat, session, file, library, analytics, papers, projects, tasks, workspace
 from app.middleware.auth import auth_middleware
+from app.services.protocol_chat import warm_protocol_retriever
 from app.services.protocol_run import maintain_protocol_runs, stop_protocol_workers
 
 # The digest service is deployed separately; it is absent from a fresh checkout.
@@ -54,12 +55,14 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     maintenance = asyncio.create_task(maintain_protocol_runs())
+    warmup = asyncio.create_task(warm_protocol_retriever())
     try:
         yield
     finally:
-        maintenance.cancel()
-        with suppress(asyncio.CancelledError):
-            await maintenance
+        for task in (warmup, maintenance):
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
         await stop_protocol_workers()
         await engine.dispose()
 

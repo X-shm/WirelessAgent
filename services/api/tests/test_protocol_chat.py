@@ -679,3 +679,30 @@ def test_rewrite_chinese_protocol_query_skips_english_and_falls_back(monkeypatch
         assert await protocol_chat.rewrite_chinese_protocol_query("报错时的中文问题") == "报错时的中文问题"
 
     asyncio.run(verify())
+
+
+def test_warm_protocol_retriever_shares_cache_key_and_handles_missing_index(monkeypatch):
+    from app.services import protocol_chat
+
+    protocol_chat._protocol_retriever.cache_clear()
+    built = []
+    monkeypatch.setattr(protocol_chat, "chroma", SimpleNamespace(client="fake-client"))
+    monkeypatch.setattr(protocol_chat, "published_collection_name", lambda client: "3gpp_protocol_qwen_v1_" + "a" * 24)
+    monkeypatch.setattr(protocol_chat, "open_protocol_index", lambda client, name: f"collection:{name}")
+    monkeypatch.setattr(protocol_chat, "ProtocolRetriever", lambda col: built.append(col) or f"retriever:{col}")
+
+    async def verify():
+        assert await protocol_chat.warm_protocol_retriever() is True
+        # Subsequent load with explicit collection name must reuse the warmed cache entry.
+        col_name = "3gpp_protocol_qwen_v1_" + "a" * 24
+        assert protocol_chat._load_protocol_retriever(col_name) == f"retriever:collection:{col_name}"
+        assert len(built) == 1
+
+        protocol_chat._protocol_retriever.cache_clear()
+        monkeypatch.setattr(protocol_chat, "published_collection_name", lambda client: (_ for _ in ()).throw(ValueError("missing")))
+        assert await protocol_chat.warm_protocol_retriever() is False
+
+    try:
+        asyncio.run(verify())
+    finally:
+        protocol_chat._protocol_retriever.cache_clear()
