@@ -18,7 +18,10 @@ from app.services.chroma_service import chroma
 from app.services.openclaw_client import openclaw
 from app.services.protocol_attachment import extract_protocol_attachment
 from app.services.protocol_chat import (
-    ProtocolCitations, load_protocol_passages, retrieve_protocol_evidence, rewrite_chinese_protocol_query,
+    ProtocolCitations,
+    load_protocol_passages,
+    retrieve_protocol_evidence,
+    rewrite_and_route_chinese_query,
 )
 from app.services.protocol_index import open_protocol_index
 from app.services.protocol_retrieval import CONTEXT_TOP_K, ProtocolRerankError, retrieval_parameters
@@ -138,22 +141,28 @@ async def _prepare_prompt(run, key=None):
     if indexed["parameters"] != retrieval_parameters():
         raise StageError("configuration_changed")
     raw_query = run.inputs["query"]
-    search_query = await make_step(
+    rewritten = await make_step(
         "query_rewrite",
         partial(
-            rewrite_chinese_protocol_query,
+            rewrite_and_route_chinese_query,
             raw_query,
             model=run.inputs.get("model"),
             api_base_url=run.inputs.get("base_url"),
             api_key=key,
         ),
     )
-    if search_query != raw_query:
-        result = await retrieve_protocol_evidence(
-            search_query, collection=indexed["collection"], scope_query=raw_query, step=make_step,
-        )
+    if isinstance(rewritten, dict):
+        search_query = rewritten.get("query") or raw_query
+        routed_intent = rewritten.get("intent")
     else:
-        result = await retrieve_protocol_evidence(raw_query, collection=indexed["collection"], step=make_step)
+        search_query = rewritten or raw_query
+        routed_intent = None
+    extra = {}
+    if search_query != raw_query:
+        extra["scope_query"] = raw_query
+    if routed_intent is not None:
+        extra["intent"] = routed_intent
+    result = await retrieve_protocol_evidence(search_query, collection=indexed["collection"], step=make_step, **extra)
 
     evidence = result["evidence"]
     rerank_trace = (result.get("trace") or {}).get("rerank") or []
