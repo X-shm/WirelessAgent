@@ -657,3 +657,25 @@ def test_protocol_citations_include_section_path_in_prompt_only():
     _, citations = renderer.finish()
     assert len(citations) == 1
     assert "section_path" not in citations[0]
+
+
+def test_rewrite_chinese_protocol_query_skips_english_and_falls_back(monkeypatch):
+    from app.services import protocol_chat
+
+    calls = []
+
+    async def fake_chat(messages, **kwargs):
+        calls.append(messages[0]["content"])
+        if "报错" in messages[0]["content"]:
+            raise RuntimeError("gateway error")
+        return {"choices": [{"message": {"content": "5G charging architecture and principles in 3GPP"}}]}
+
+    monkeypatch.setattr(protocol_chat.openclaw, "chat", fake_chat)
+
+    async def verify():
+        assert await protocol_chat.rewrite_chinese_protocol_query("How does charging work in 5G?") == "How does charging work in 5G?"
+        assert calls == []
+        assert await protocol_chat.rewrite_chinese_protocol_query("帮我检索一下5g的计费标准") == "5G charging architecture and principles in 3GPP"
+        assert await protocol_chat.rewrite_chinese_protocol_query("报错时的中文问题") == "报错时的中文问题"
+
+    asyncio.run(verify())

@@ -360,3 +360,26 @@ class ProtocolRetrievalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result["trace"]["rrf"]), 25)
         self.assertIn("chunk-59", [row["chunk_id"] for row in result["trace"]["rrf"]])
         self.assertEqual(result["evidence"][0]["chunk_id"], "chunk-59")
+
+    async def test_heading_only_chunk_expands_to_body_and_seq_sorts_numerically(self):
+        # Verify :prose:001 sorts before :normative_requirement:002 on the same page,
+        # and a heading-only chunk expands to its following body chunk.
+        self.ids[0] = "TS32255:R19:V19.7.0:Chunk:5.1:prose:001"
+        self.ids[1] = "TS32255:R19:V19.7.0:Chunk:5.1:normative_requirement:002"
+        self.documents[0] = "5.1   5G data connectivity charging principles"
+        self.documents[1] = "The SMF embeds the CTF and sends Charging Data Request to the CHF."
+        meta = {
+            "document_id": "TS32255-V19.7.0", "spec": "3GPP TS 32.255", "release": 19,
+            "version": "19.7.0", "clause": "5.1", "pdf_page_start": 27, "pdf_page_end": 27,
+            "section_path": "5 Charging > 5.1 5G data connectivity charging principles",
+        }
+        self.metadatas[0] = meta
+        self.metadatas[1] = meta
+        self.retriever = retrieval.ProtocolRetriever(self.collection)
+        self.assertEqual(
+            self.retriever.clause_chunks[("TS32255-V19.7.0", "5.1")],
+            [self.ids[0], self.ids[1]],
+        )
+        # If rerank picks the heading-only chunk #0, _select_evidence replaces it with body chunk #1.
+        selected = self.retriever._select_evidence([(self.ids[0], 0.99), (self.ids[2], 0.5)], [])
+        self.assertEqual(selected[0], self.ids[1])

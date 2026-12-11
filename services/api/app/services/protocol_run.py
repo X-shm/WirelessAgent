@@ -17,7 +17,7 @@ from anyio.to_thread import run_sync
 from app.services.chroma_service import chroma
 from app.services.openclaw_client import openclaw
 from app.services.protocol_attachment import extract_protocol_attachment
-from app.services.protocol_chat import ProtocolCitations, retrieve_protocol_evidence
+from app.services.protocol_chat import ProtocolCitations, retrieve_protocol_evidence, rewrite_chinese_protocol_query
 from app.services.protocol_index import open_protocol_index
 from app.services.protocol_retrieval import ProtocolRerankError, retrieval_parameters
 from app.services.protocol_scope import ProtocolScopeUnavailable, requested_protocol_scope
@@ -101,7 +101,7 @@ async def _step(run, stage, operation, *, remote=False):
         return value
 
 
-async def _prepare_prompt(run):
+async def _prepare_prompt(run, key=None):
     make_step = partial(_step, run)
 
     async def attachments():
@@ -132,7 +132,23 @@ async def _prepare_prompt(run):
     indexed = await make_step("index", index)
     if indexed["parameters"] != retrieval_parameters():
         raise StageError("configuration_changed")
-    result = await retrieve_protocol_evidence(run.inputs["query"], collection=indexed["collection"], step=make_step)
+    raw_query = run.inputs["query"]
+    search_query = await make_step(
+        "query_rewrite",
+        partial(
+            rewrite_chinese_protocol_query,
+            raw_query,
+            model=run.inputs.get("model"),
+            api_base_url=run.inputs.get("base_url"),
+            api_key=key,
+        ),
+    )
+    if search_query != raw_query:
+        result = await retrieve_protocol_evidence(
+            search_query, collection=indexed["collection"], scope_query=raw_query, step=make_step,
+        )
+    else:
+        result = await retrieve_protocol_evidence(raw_query, collection=indexed["collection"], step=make_step)
     renderer = ProtocolCitations(result["evidence"])
     prompt = run.inputs["prompt"] + "\n\n" + files + renderer.prompt
     input_bytes = len(prompt.encode()) + sum(len(message["content"].encode()) for message in run.inputs["messages"])
@@ -238,7 +254,7 @@ async def _execute(run, key, handle):
                         if ("embedding" in run.attempts and "scope" not in run.attempts
                                 and requested_protocol_scope(run.inputs["query"])):
                             raise StageError("configuration_changed")
-                        prepared = await _step(run, "prompt", partial(_prepare_prompt, run))
+                        prepared = await _step(run, "prompt", partial(_prepare_prompt, run, key))
                         citations = await _answer(run, prepared, key)
                 status = "complete"
             except LeaseLost:

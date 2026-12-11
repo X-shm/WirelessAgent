@@ -10,12 +10,19 @@ from anyio.to_thread import run_sync
 
 from app.config import settings
 from app.services.chroma_service import chroma
+from app.services.openclaw_client import openclaw
 from app.services.protocol_index import official_protocol_url, open_protocol_index
 from app.services.protocol_retrieval import ProtocolRetriever, _run_once
 
 
 _MARKER = re.compile(r"\[(S[0-9]+)\]")
 _INCOMPLETE_MARKER = re.compile(r"\[(?:S[0-9]*)?\Z")
+_HAS_CJK = re.compile(r"[\u4e00-\u9fff]")
+_REWRITE_PROMPT = (
+    "Translate the user's Chinese 3GPP/wireless question into one concise English technical search query "
+    "for retrieving official 3GPP specifications. Preserve any exact TS numbers, Release/version numbers, "
+    "clause numbers, and NF/API names. Output only the English search query with no explanation."
+)
 _CITATION_FIELDS = (
     "document_id", "spec", "release", "version", "clause", "pdf_page_start", "authority", "content_type",
 )
@@ -32,13 +39,35 @@ def _load_protocol_retriever(name):
         return _protocol_retriever(name)
 
 
-async def retrieve_protocol_evidence(query: str, *, collection=None, step=_run_once) -> dict:
+async def rewrite_chinese_protocol_query(query: str, *, model=None, api_base_url=None, api_key=None) -> str:
+    if not _HAS_CJK.search(query):
+        return query
+    try:
+        response = await openclaw.chat(
+            [{"role": "user", "content": query}],
+            system_prompt=_REWRITE_PROMPT,
+            model=model,
+            api_base_url=api_base_url,
+            api_key=api_key,
+            temperature=0,
+            max_tokens=120,
+        )
+        content = ((response.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+        rewritten = " ".join(content.strip().strip('"').strip("'").split())
+        if rewritten and len(rewritten) <= 240 and not _HAS_CJK.search(rewritten):
+            return rewritten
+    except Exception:
+        pass
+    return query
+
+
+async def retrieve_protocol_evidence(query: str, *, collection=None, scope_query=None, step=_run_once) -> dict:
     key = settings.dashscope_api_key.get_secret_value().strip()
     if not key:
         raise RuntimeError("DASHSCOPE_API_KEY is missing")
     retriever = await run_sync(_load_protocol_retriever, collection)
     async with httpx.AsyncClient() as http:
-        return await retriever.search(query, http, key, step=step)
+        return await retriever.search(query, http, key, scope_query=scope_query, step=step)
 
 
 class ProtocolCitations:

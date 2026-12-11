@@ -24,12 +24,52 @@ BM25_PARAMETERS = {"k1": 1.5, "b": 0.75, "epsilon": 0.25}
 RERANK_MODEL = "qwen3.7-text-rerank"
 RERANK_URL = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
 TOKEN = re.compile(r"[^\W_]+(?:[./_-][^\W_]+)*")
+_CHUNK_SEQ = re.compile(r":(\d+)(?::step-\d+-\d+)?$")
 _CLAUSE_REF = re.compile(r"\b\d+\.\d+")
 _API_NAME = re.compile(r"\bN[a-z]{2,5}_[A-Za-z0-9_]+")
 _OVERVIEW_QUERY = re.compile(
-    r"(?:\b(?:how\s+does|how\s+do|what\s+is|what\s+are|explain|overview|describe)\b|如何|怎么(?:工作|实现)|什么是|原理|概述|介绍)",
+    r"(?:\b(?:how\s+does|how\s+do|what\s+is|what\s+are|explain|overview|describe)\b|如何|怎么(?:工作|实现)|什么是|原理|概述|介绍|检索|查(?:一下|下)|了解)",
     re.I,
 )
+_ZH_3GPP_TERMS = (
+    ("计费", "charging CHF Nchf CDR"),
+    ("网络切片", "network slicing S-NSSAI NSSAI"),
+    ("切片", "network slicing S-NSSAI"),
+    ("会话建立", "PDU session establishment"),
+    ("会话管理", "session management SMF"),
+    ("注册", "registration AMF"),
+    ("切换", "handover mobility"),
+    ("漫游", "roaming LBO home routed"),
+    ("策略控制", "policy control PCF PCC"),
+    ("策略", "policy PCF PCC"),
+    ("鉴权", "authentication AUSF"),
+    ("认证", "authentication security"),
+    ("安全", "security integrity ciphering"),
+    ("架构", "architecture framework"),
+    ("流程", "procedure"),
+    ("服务质量", "QoS 5QI"),
+)
+
+
+def _chunk_seq_num(chunk_id):
+    match = _CHUNK_SEQ.search(chunk_id)
+    return int(match[1]) if match else 10**9
+
+
+def _is_heading_only(text, metadata):
+    section_path = metadata.get("section_path") or ""
+    if not section_path:
+        return False
+    compact = " ".join((text or "").split()).lower()
+    if not compact or len(compact) > 160:
+        return False
+    leaf = " ".join(section_path.split(">")[-1].split()).lower()
+    return bool(leaf) and (compact == leaf or (len(compact) <= len(leaf) + 12 and leaf in compact))
+
+
+def _lexical_query(query):
+    extras = [terms for zh, terms in _ZH_3GPP_TERMS if zh in query]
+    return f"{query} {' '.join(extras)}" if extras else query
 
 
 def retrieval_parameters(document_id=None):
@@ -86,6 +126,7 @@ class ProtocolRetriever:
         self.chunk_clauses = {}
         self.chunk_pages = {}
         self.chunk_content_types = {}
+        self.heading_only_chunks = set()
         self.architecture_positions = []
         self.clause_chunks = {}
         self.document_metadata = {}
@@ -99,6 +140,8 @@ class ProtocolRetriever:
                     document_id = metadata["document_id"]
                     self.document_ids.append(document_id)
                     self.chunk_documents[chunk_id] = document_id
+                    if _is_heading_only(text, metadata):
+                        self.heading_only_chunks.add(chunk_id)
                     content_type = metadata.get("content_type")
                     if content_type:
                         self.chunk_content_types[chunk_id] = content_type
@@ -111,7 +154,7 @@ class ProtocolRetriever:
                         clause_str = str(clause)
                         self.chunk_clauses[chunk_id] = clause_str
                         self.clause_chunks.setdefault((document_id, clause_str), []).append(
-                            (page_start if isinstance(page_start, int) else 0, chunk_id)
+                            (page_start if isinstance(page_start, int) else 0, _chunk_seq_num(chunk_id), chunk_id)
                         )
                     if isinstance(page_start, int):
                         self.chunk_pages[chunk_id] = (page_start, page_end if isinstance(page_end, int) else page_start)
@@ -126,7 +169,7 @@ class ProtocolRetriever:
             raise ValueError("Protocol collection changed while loading BM25")
         for key, items in self.clause_chunks.items():
             items.sort()
-            self.clause_chunks[key] = [chunk_id for _, chunk_id in items]
+            self.clause_chunks[key] = [chunk_id for _, _, chunk_id in items]
 
     async def _scope(self, requested, document_id):
         available = set(self.document_metadata)
@@ -158,7 +201,7 @@ class ProtocolRetriever:
         return _rank((hit["chunk_id"], 1.0 - hit["distance"]) for hit in hits)
 
     def _lexical(self, query, document_ids):
-        tokens = TOKEN.findall(query.lower())
+        tokens = TOKEN.findall(_lexical_query(query).lower())
         if document_ids:
             allowed_docs = set(document_ids)
             positions = [position for position, doc_id in enumerate(self.document_ids) if doc_id in allowed_docs]
@@ -188,9 +231,13 @@ class ProtocolRetriever:
             positions = self.architecture_positions
         if not positions:
             return []
-        tokens = TOKEN.findall(f"{query} architecture overview framework".lower())
+        tokens = TOKEN.findall(f"{_lexical_query(query)} architecture overview framework".lower())
         scores = self.bm25.get_batch_scores(tokens, positions)
-        positive = ((self.chunk_ids[pos], float(score)) for pos, score in zip(positions, scores, strict=True) if score > 0)
+        positive = (
+            (self.chunk_ids[pos], float(score))
+            for pos, score in zip(positions, scores, strict=True)
+            if score > 0 and self.chunk_ids[pos] not in self.heading_only_chunks
+        )
         return _rank(positive, OVERVIEW_CANDIDATES)
 
     def _merge_overview_candidates(self, fused, overview):
@@ -298,18 +345,41 @@ class ProtocolRetriever:
             return None
         return prev_id
 
+    def _expand_heading_chunk(self, chunk_id):
+        if chunk_id not in self.heading_only_chunks:
+            return chunk_id
+        doc_id = self.chunk_documents.get(chunk_id)
+        clause = self.chunk_clauses.get(chunk_id)
+        if not doc_id or not clause:
+            return None
+        ordered = self.clause_chunks.get((doc_id, clause)) or []
+        if chunk_id not in ordered:
+            return None
+        for neighbor in ordered[ordered.index(chunk_id) + 1:]:
+            if neighbor not in self.heading_only_chunks:
+                return neighbor
+        return None
+
     def _select_evidence(self, reranked, preferred_specs, document_ids=(), limit=CONTEXT_TOP_K):
         paired = self._select_comparison_evidence(reranked, document_ids)
         if paired:
             return paired
+        expanded = []
+        seen = set()
+        for chunk_id, score in reranked:
+            resolved = self._expand_heading_chunk(chunk_id)
+            if resolved and resolved not in seen:
+                expanded.append((resolved, score))
+                seen.add(resolved)
+        pool = expanded if len(expanded) >= min(limit, len(reranked)) else reranked
         if not preferred_specs:
-            selected = [chunk_id for chunk_id, _ in reranked[:limit]]
+            selected = [chunk_id for chunk_id, _ in pool[:limit]]
         else:
             preferred = set(preferred_specs)
             primary_limit = min(PREFERRED_SPEC_SLOTS, max(1, limit - 1)) if limit > 1 else limit
             primary = []
             other = []
-            for chunk_id, _ in reranked:
+            for chunk_id, _ in pool:
                 doc_id = self.chunk_documents.get(chunk_id)
                 spec = self.document_metadata.get(doc_id, (None,))[0] if doc_id else None
                 if spec in preferred and len(primary) < primary_limit:
@@ -319,15 +389,16 @@ class ProtocolRetriever:
             selected = (primary + other)[:limit]
         if selected:
             opening = self._preceding_opening_chunk(selected[0])
-            if opening and opening not in selected:
+            if opening and opening not in selected and opening not in self.heading_only_chunks:
                 selected = [opening, *selected][:limit]
         return selected
 
     async def search(self, query: str, http: httpx.AsyncClient, api_key: str, *, document_id: str | None = None,
-                     step=_run_once) -> dict:
-        requested = requested_protocol_scope(query)
+                     scope_query: str | None = None, step=_run_once) -> dict:
+        scope_source = scope_query or query
+        requested = requested_protocol_scope(scope_source)
         has_positive_scope = any(not selector.get("exclude") for selector in requested)
-        preferred_specs = [] if (has_positive_scope or document_id) else mentioned_protocol_specs(query)
+        preferred_specs = [] if (has_positive_scope or document_id) else mentioned_protocol_specs(scope_source)
         document_ids = (document_id,) if document_id else ()
         if requested:
             scope = await step("scope", partial(self._scope, requested, document_id))
