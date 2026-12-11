@@ -84,6 +84,14 @@ async def retrieve_protocol_evidence(query: str, *, collection=None, scope_query
         return await retriever.search(query, http, key, scope_query=scope_query, step=step)
 
 
+async def load_protocol_passages(ids: list[str], *, collection=None) -> list[dict]:
+    if not ids:
+        return []
+    retriever = await run_sync(_load_protocol_retriever, collection)
+    passages = await run_sync(retriever._passages, ids, ())
+    return [passages[cid] for cid in ids if cid in passages]
+
+
 class ProtocolCitations:
     def __init__(self, evidence: list[dict]):
         self.sources = {}
