@@ -1,7 +1,10 @@
 """Hybrid retrieval and cloud reranking for the 3GPP protocol collection."""
 
-import re
+from array import array
+from collections import Counter
 from functools import partial
+import math
+import re
 
 import httpx
 from anyio.to_thread import run_sync
@@ -112,18 +115,123 @@ async def _run_once(_name, operation, *, remote=False):
     return await operation()
 
 
+class _InvertedBM25Okapi:
+    """Memory-compact inverted-index BM25Okapi matching rank_bm25.BM25Okapi scoring."""
+
+    def __init__(self, corpus, *, k1: float = 1.5, b: float = 0.75, epsilon: float = 0.25):
+        self.k1 = k1
+        self.b = b
+        self.epsilon = epsilon
+        postings_docs: dict[str, array] = {}
+        postings_tfs: dict[str, array] = {}
+        doc_lens = array("I")
+
+        for doc_id, tokens in enumerate(corpus):
+            doc_lens.append(len(tokens))
+            if not tokens:
+                continue
+            freqs = Counter(tokens)
+            for term, tf in freqs.items():
+                docs_arr = postings_docs.get(term)
+                if docs_arr is None:
+                    postings_docs[term] = array("I", (doc_id,))
+                    postings_tfs[term] = array("I", (tf,))
+                else:
+                    docs_arr.append(doc_id)
+                    postings_tfs[term].append(tf)
+
+        self.corpus_size = len(doc_lens)
+        self.avgdl = (sum(doc_lens) / self.corpus_size) if self.corpus_size else 0.0
+        self.postings: dict[str, tuple[array, array]] = {
+            term: (postings_docs[term], postings_tfs[term]) for term in postings_docs
+        }
+
+        idf: dict[str, float] = {}
+        idf_sum = 0.0
+        negative_terms = []
+        n = self.corpus_size
+        for term, (docs_arr, _) in self.postings.items():
+            df = len(docs_arr)
+            val = math.log(n - df + 0.5) - math.log(df + 0.5)
+            idf[term] = val
+            idf_sum += val
+            if val < 0:
+                negative_terms.append(term)
+        avg_idf = (idf_sum / len(idf)) if idf else 0.0
+        eps = epsilon * avg_idf
+        for term in negative_terms:
+            idf[term] = eps
+        self.idf = idf
+
+        if self.avgdl > 0:
+            inv_avgdl = b / self.avgdl
+            one_minus_b = 1.0 - b
+            self.doc_norm = array("d", (k1 * (one_minus_b + dl * inv_avgdl) for dl in doc_lens))
+        else:
+            self.doc_norm = array("d", (k1 * (1.0 - b) for _ in doc_lens))
+
+    def score_top(
+        self,
+        tokens: list[str],
+        chunk_ids: list[str],
+        limit: int,
+        *,
+        allowed_positions: set[int] | None = None,
+        positive_only: bool = False,
+        excluded_chunk_ids: set[str] | None = None,
+    ) -> list[tuple[str, float]]:
+        scores: dict[int, float] = {}
+        k1_plus_1 = self.k1 + 1.0
+        doc_norm = self.doc_norm
+        postings = self.postings
+        idf_map = self.idf
+
+        for term in tokens:
+            entry = postings.get(term)
+            if entry is None:
+                continue
+            term_idf = idf_map[term]
+            docs_arr, tfs_arr = entry
+            if allowed_positions is None:
+                for doc_id, tf in zip(docs_arr, tfs_arr):
+                    scores[doc_id] = scores.get(doc_id, 0.0) + term_idf * (tf * k1_plus_1) / (tf + doc_norm[doc_id])
+            else:
+                for doc_id, tf in zip(docs_arr, tfs_arr):
+                    if doc_id in allowed_positions:
+                        scores[doc_id] = scores.get(doc_id, 0.0) + term_idf * (tf * k1_plus_1) / (tf + doc_norm[doc_id])
+
+        ranked_items = (
+            (chunk_ids[doc_id], score)
+            for doc_id, score in scores.items()
+            if (not positive_only or score > 0)
+            and (excluded_chunk_ids is None or chunk_ids[doc_id] not in excluded_chunk_ids)
+        )
+        top = _rank(ranked_items, limit)
+        if positive_only or len(top) >= limit:
+            return top
+
+        seen_docs = set(scores)
+        candidate_positions = allowed_positions if allowed_positions is not None else range(self.corpus_size)
+        zero_chunks = sorted(
+            chunk_ids[pos]
+            for pos in candidate_positions
+            if pos not in seen_docs and (excluded_chunk_ids is None or chunk_ids[pos] not in excluded_chunk_ids)
+        )
+        need = limit - len(top)
+        return _rank([*top, *((cid, 0.0) for cid in zero_chunks[:need])], limit)
+
+
 class ProtocolRetriever:
     """Build BM25 once from the same published Chroma collection used for dense search."""
 
     def __init__(self, collection):
-        from rank_bm25 import BM25Okapi
-
         count = collection.count()
         if not count:
             raise ValueError("The protocol collection is empty")
         self.collection = collection
         self.chunk_ids = []
         self.document_ids = []
+        self.doc_positions: dict[str, set[int]] = {}
         self.chunk_documents = {}
         self.chunk_clauses = {}
         self.chunk_pages = {}
@@ -141,6 +249,7 @@ class ProtocolRetriever:
                     self.chunk_ids.append(chunk_id)
                     document_id = metadata["document_id"]
                     self.document_ids.append(document_id)
+                    self.doc_positions.setdefault(document_id, set()).add(position)
                     self.chunk_documents[chunk_id] = document_id
                     if _is_heading_only(text, metadata):
                         self.heading_only_chunks.add(chunk_id)
@@ -166,7 +275,8 @@ class ProtocolRetriever:
                         )
                     yield TOKEN.findall(_search_text(text, metadata).lower())
 
-        self.bm25 = BM25Okapi(corpus_tokens(), **BM25_PARAMETERS)
+        self.bm25 = _InvertedBM25Okapi(corpus_tokens(), **BM25_PARAMETERS)
+        self.architecture_position_set = set(self.architecture_positions)
         if len(self.chunk_ids) != count or len(set(self.chunk_ids)) != count:
             raise ValueError("Protocol collection changed while loading BM25")
         for key, items in self.clause_chunks.items():
@@ -222,17 +332,16 @@ class ProtocolRetriever:
         hits = dense_protocol_search(self.collection, vector, top_k=DENSE_TOP_K, document_ids=document_ids, include_content=False)
         return _rank((hit["chunk_id"], 1.0 - hit["distance"]) for hit in hits)
 
+    def _allowed_positions(self, document_ids):
+        positions = set()
+        for doc_id in document_ids:
+            positions.update(self.doc_positions.get(doc_id, ()))
+        return positions
+
     def _lexical(self, query, document_ids):
         tokens = TOKEN.findall(_lexical_query(query).lower())
-        if document_ids:
-            allowed_docs = set(document_ids)
-            positions = [position for position, doc_id in enumerate(self.document_ids) if doc_id in allowed_docs]
-            ids = (self.chunk_ids[position] for position in positions)
-            scores = self.bm25.get_batch_scores(tokens, positions)
-        else:
-            ids = self.chunk_ids
-            scores = self.bm25.get_scores(tokens)
-        return _rank(((chunk_id, float(score)) for chunk_id, score in zip(ids, scores, strict=True)), BM25_TOP_K)
+        allowed = self._allowed_positions(document_ids) if document_ids else None
+        return self.bm25.score_top(tokens, self.chunk_ids, BM25_TOP_K, allowed_positions=allowed)
 
     def _is_broad_overview_query(self, query, requested, preferred_specs):
         return (
@@ -244,23 +353,23 @@ class ProtocolRetriever:
         )
 
     def _architecture_lexical(self, query, document_ids):
-        if not self.architecture_positions:
+        if not self.architecture_position_set:
             return []
         if document_ids:
-            allowed_docs = set(document_ids)
-            positions = [pos for pos in self.architecture_positions if self.document_ids[pos] in allowed_docs]
+            positions = self.architecture_position_set & self._allowed_positions(document_ids)
         else:
-            positions = self.architecture_positions
+            positions = self.architecture_position_set
         if not positions:
             return []
         tokens = TOKEN.findall(f"{_lexical_query(query)} architecture overview framework".lower())
-        scores = self.bm25.get_batch_scores(tokens, positions)
-        positive = (
-            (self.chunk_ids[pos], float(score))
-            for pos, score in zip(positions, scores, strict=True)
-            if score > 0 and self.chunk_ids[pos] not in self.heading_only_chunks
+        return self.bm25.score_top(
+            tokens,
+            self.chunk_ids,
+            OVERVIEW_CANDIDATES,
+            allowed_positions=positions,
+            positive_only=True,
+            excluded_chunk_ids=self.heading_only_chunks,
         )
-        return _rank(positive, OVERVIEW_CANDIDATES)
 
     def _merge_overview_candidates(self, fused, overview):
         if not overview:

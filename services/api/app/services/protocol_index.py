@@ -6,6 +6,8 @@ import json
 import os
 import re
 import tempfile
+from threading import Lock
+import weakref
 from pathlib import Path
 
 import httpx
@@ -227,13 +229,24 @@ def published_collection_name(client):
     return name
 
 
+_OPEN_INDEX_CACHE: dict[tuple, tuple[weakref.ReferenceType, object]] = {}
+_OPEN_INDEX_LOCK = Lock()
+
+
 def open_protocol_index(client, name=None):
+    persist_dir = Path(client.get_settings().persist_directory)
     name = name or published_collection_name(client)
     if not re.fullmatch(rf"{COLLECTION}_[a-f0-9]{{24}}", name):
         raise ValueError("Invalid protocol index name")
-    ready_file = Path(client.get_settings().persist_directory) / f"{name}.ready.json"
+    ready_file = persist_dir / f"{name}.ready.json"
     if not ready_file.is_file():
         raise ValueError("Protocol collection has not finished building")
+    st = ready_file.stat()
+    cache_key = (id(client), str(persist_dir), name, st.st_mtime_ns, st.st_size)
+    with _OPEN_INDEX_LOCK:
+        cached = _OPEN_INDEX_CACHE.get(cache_key)
+        if cached is not None and cached[0]() is client:
+            return cached[1]
     ready = json.loads(ready_file.read_text(encoding="utf-8"))
     collection = client.get_collection(name, embedding_function=None)
     metadata = collection.metadata or {}
@@ -243,6 +256,15 @@ def open_protocol_index(client, name=None):
         or collection.count() != metadata.get("expected_rows")
     ):
         raise ValueError("Protocol collection is incomplete or incompatible")
+    try:
+        client_ref = weakref.ref(client)
+    except TypeError:
+        client_ref = None
+    if client_ref is not None:
+        with _OPEN_INDEX_LOCK:
+            if len(_OPEN_INDEX_CACHE) >= 8:
+                _OPEN_INDEX_CACHE.clear()
+            _OPEN_INDEX_CACHE[cache_key] = (client_ref, collection)
     return collection
 
 

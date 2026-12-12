@@ -11,7 +11,9 @@ from app.services.protocol_aux import AUX_LLM_TIMEOUT, resolve_aux_llm
 # Initial conservative thresholds; calibrate against labeled evaluation sets before tuning.
 INSUFFICIENT_SCORE_THRESHOLD = 0.15
 UNCERTAIN_SCORE_THRESHOLD = 0.72
+HIGH_CONFIDENCE_SAME_SERIES_THRESHOLD = 0.85
 JUDGE_CANDIDATE_LIMIT = 15
+_TS_SERIES = re.compile(r"\bTS\s*(\d{2})\.\d+", re.I)
 INSUFFICIENT_MESSAGE = (
     "当前索引证据不足，无法可靠回答该问题。"
     "请补充具体的 3GPP 规范号（如 TS 23.501、TS 23.502、TS 29.512）、Release/版本号或具体业务场景后重试。"
@@ -47,6 +49,10 @@ def needs_sufficiency_review(rerank_trace: list[dict], evidence: list[dict], *, 
     if not explicit_single_spec:
         specs = {row.get("metadata", {}).get("spec") for row in evidence if row.get("metadata", {}).get("spec")}
         if len(specs) > 1:
+            if isinstance(top_score, (int, float)) and top_score >= HIGH_CONFIDENCE_SAME_SERIES_THRESHOLD:
+                series = {m.group(1) for spec in specs if (m := _TS_SERIES.search(str(spec)))}
+                if len(series) == 1 and len(series) == len({(m.group(1) if (m := _TS_SERIES.search(str(s))) else s) for s in specs}):
+                    return "sufficient"
             return "review"
     return "sufficient"
 
