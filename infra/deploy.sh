@@ -46,6 +46,18 @@ fi
     --service-pid "$(systemctl show wireless-agent --property=MainPID --value)"
 )
 
+# Snapshot the live database before replacing any files. Never auto-restore over new writes.
+database_check() {
+  (
+    cd "${BASE}/backend"
+    PYTHONSAFEPATH=1 PYTHONPATH="${RELEASE}/services/api" "${BACKEND_PYTHON}" \
+      "${RELEASE}/services/api/app/services/deploy_backup.py" "$1" \
+      --service-pid "$(systemctl show wireless-agent --property=MainPID --value)" \
+      --directory "${BACKUP_DIR}/database-${TS}"
+  )
+}
+database_check backup
+
 # 1. 备份当前线上代码
 mkdir -p "${BACKUP_DIR}"
 tar -czf "${BACKUP_DIR}/backend-${TS}.tar.gz" -C "${BASE}" backend/app backend/scripts 2>/dev/null || true
@@ -82,6 +94,7 @@ systemctl restart wireless-agent
 # 6. 健康检查（最多重试 10 次，每次间隔 2s）
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   if curl -sf http://127.0.0.1:8000/api/health >/dev/null 2>&1; then
+    database_check verify
     echo "OK: $(curl -s http://127.0.0.1:8000/api/health)"
     exit 0
   fi

@@ -17,6 +17,7 @@ email-validator>=2.1.0
 aiofiles>=24.1.0
 
 slowapi
+psutil>=5.9
 pypdf>=5.0.0
 pymupdf>=1.24.0
 numpy>=1.24

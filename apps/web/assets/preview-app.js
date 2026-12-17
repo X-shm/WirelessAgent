@@ -2,8 +2,27 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const API = '/api';
+  // One page load is one visit. Client events cannot register a login.
+  function visitorId() {
+    const key = 'wa_visitor_v1';
+    let id = localStorage.getItem(key);
+    if (!id) {
+      id = crypto.randomUUID();
+      localStorage.setItem(key, id);
+    }
+    return id;
+  }
+  async function countVisit() {
+    const id = visitorId();
+    await fetch(API + '/analytics/visit', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      keepalive: true, body: JSON.stringify({ visitor_id: id })
+    });
+  }
+  countVisit().catch(() => {});
   const TOKEN_KEY = 'token';
-  const CONV_KEY = 'wa_preview_conversations_v2';
+  const LEGACY_CONV_KEY = 'wa_preview_conversations_v2';
+  const CONV_KEY = 'wa_conversation_meta_v3';
   const ACTIVE_KEY = 'wa_preview_active_v2';
   const PROJECT_KEY = 'wa_preview_projects_v1';
   const SESSION_MODES_KEY = 'wa_preview_session_modes_v1';
@@ -22,16 +41,17 @@
     const target = state.isGuest ? sessionStorage : localStorage;
     target.setItem('user', JSON.stringify(user));
   }
+  let interrupted = null;
   const state = {
     token: readToken(),
     isGuest: !localStorage.getItem(TOKEN_KEY) && !!sessionStorage.getItem(TOKEN_KEY),
-    user: loadJSON('user', { display_name: '游客', email: '' }),
+    user: { display_name: '游客', email: '' },
     avatarColor: localStorage.getItem('profile_avatar_color') || '#d65c2d',
     sessionModes: loadJSON(SESSION_MODES_KEY, {}),
     attachments: { chat: [], work: [] },
-    conversations: loadJSON(CONV_KEY, []),
+    conversations: [],
     active: loadJSON(ACTIVE_KEY, { chat: null, work: null }),
-    projects: loadJSON(PROJECT_KEY, []),
+    projects: [],
     activeProject: null,
     activeWorkspaceProject: null,
     workTool: null,
@@ -40,6 +60,17 @@
     currentView: 'chat',
     secondaryMode: 'chat'
   };
+  async function heartbeat() {
+    if (!state.token || interrupted || !state.user.user_id || document.hidden) return;
+    try {
+      await fetch(API + '/analytics/heartbeat', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ visitor_id: visitorId() })
+      });
+    } catch (_) { /* Monitoring must not interrupt the workspace. */ }
+  }
+  setInterval(heartbeat, 30000);
+  document.addEventListener('visibilitychange', heartbeat);
   if (!Array.isArray(state.conversations)) state.conversations = [];
   if (!state.active || typeof state.active !== 'object') state.active = { chat: null, work: null };
   const modes = {
@@ -59,8 +90,13 @@
     menuBtn: $('#menuBtn'), pageTitle: $('#pageTitle'), newChat: $('#newChatBtn'), projectSection: $('#projectSection'), projectList: $('#projectList'), newProjectBtn: $('#newProjectBtn'), historyLabel: $('#historyLabel'), toggleProjectsAll: $('#toggleProjectsAll'), toggleHistoryAll: $('#toggleHistoryAll')
   };
   function saveState() {
-    localStorage.setItem(CONV_KEY, JSON.stringify(state.conversations));
-    localStorage.setItem(ACTIVE_KEY, JSON.stringify(state.active));
+    // The server owns message history. Do not replace legacy text with an empty loading state.
+    if (interrupted) return;
+    try {
+      const metadata = state.conversations.map(({id, mode, pinned}) => ({id, mode, pinned}));
+      localStorage.setItem(CONV_KEY, JSON.stringify(metadata));
+      localStorage.setItem(ACTIVE_KEY, JSON.stringify(state.active));
+    } catch (_) { /* A full browser cache must not prevent sending. */ }
   }
   function saveProjects() {
     localStorage.setItem(PROJECT_KEY, JSON.stringify(state.projects));
@@ -1031,8 +1067,31 @@
     const pin = modes[mode].menu.querySelector('[data-action="pin"]');
     if (pin) pin.textContent = conv && conv.pinned ? '取消置顶' : '置顶';
   }
-  async function ensureToken(force = false) {
-    if (force) { state.token = null; clearToken(); state.isGuest = true; }
+  function requireLogin(mode, text) {
+    if (!interrupted) {
+      interrupted = {
+        userId: state.user.user_id || tokenPayload().sub,
+        active: { ...state.active }, mode: mode || state.secondaryMode, text: text || ''
+      };
+    }
+    state.conversations = [];
+    state.projects = [];
+    state.active = { chat: null, work: null };
+    state.attachments = { chat: [], work: [] };
+    for (const key of ['chat', 'work']) {
+      modes[key].input.value = '';
+      renderMode(key);
+    }
+    state.user = { display_name: '游客', email: '' };
+    updateProfileUI();
+    show('login');
+    loginError.textContent = '登录已过期，请重新登录原账号以继续之前的对话。';
+    loginError.style.display = 'block';
+    throw new Error(loginError.textContent);
+  }
+
+  async function ensureToken() {
+    if (interrupted) return requireLogin();
     if (state.token) return state.token;
     const res = await fetch(API + '/auth/guest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
     if (!res.ok) throw new Error('游客登录失败');
@@ -1042,13 +1101,26 @@
     state.isGuest = true;
     return state.token;
   }
-  function tokenEmail() {
+  function tokenPayload() {
     try {
       const payload = state.token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
-      return JSON.parse(atob(payload)).email || '';
-    } catch (_) { return ''; }
+      return JSON.parse(atob(payload));
+    } catch (_) { return {}; }
   }
+  function tokenEmail() { return interrupted ? '' : tokenPayload().email || ''; }
   function updateProfileUI() {
+    let link = $('#usageLink');
+    if (state.user.can_view_usage && !link) {
+      link = document.createElement('a');
+      link.id = 'usageLink';
+      link.href = '/assets/admin.html#workspace';
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.className = 'secondary-btn';
+      link.style.cssText = 'display:inline-flex;margin:12px 0;text-decoration:none';
+      link.textContent = '管理员监控后台 →';
+      $('#profileAccountHint')?.parentElement?.after(link);
+    } else if (!state.user.can_view_usage) link?.remove();
     const name = state.user.display_name || '游客';
     const initial = name.trim().slice(0, 1) || '游';
     ['profileAvatar', 'settingsAvatar'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = initial; });
@@ -1123,29 +1195,28 @@
       updateProfileUI();
       return;
     }
-    try {
-      const res = await fetch(API + '/auth/me', { headers: { Authorization: 'Bearer ' + state.token } });
-      if (res.ok) {
-        const data = await res.json();
-        state.user = { display_name: data.display_name || '用户', email: data.email || tokenEmail() };
-        saveUserRecord(state.user);
-      } else {
-        const stored = loadJSON('user', null);
-        if (stored) state.user = { ...state.user, ...stored };
-        state.user.email = state.user.email || tokenEmail();
-      }
-    } catch (_) {
-      state.user.email = state.user.email || tokenEmail();
-    }
+    const token = state.token;
+    const res = await fetch(API + '/auth/me', { headers: { Authorization: 'Bearer ' + token } });
+    if (token !== state.token) return;
+    if (res.status === 401 || res.status === 404) return requireLogin();
+    if (!res.ok) throw new Error('暂时无法获取账号信息，请刷新重试');
+    const data = await res.json();
+    state.isGuest = data.is_guest ?? state.isGuest;
+    state.user = { ...data, display_name: data.display_name || '用户', email: data.email || tokenEmail() };
+    saveUserRecord(state.user);
+    heartbeat();
     updateProfileUI();
   }
-    async function loadProjectsFromServer() {
+  async function loadProjectsFromServer() {
     await ensureToken();
-    const res = await fetch(API + '/projects/', { headers: { Authorization: 'Bearer ' + state.token } });
-    if (res.status === 401) { await ensureToken(true); return loadProjectsFromServer(); }
+    const token = state.token;
+    const res = await fetch(API + '/projects/', { headers: { Authorization: 'Bearer ' + token } });
+    if (token !== state.token) return;
+    if (res.status === 401) return requireLogin();
     if (!res.ok) return;
     const rows = await res.json();
-    const previous = new Map(state.projects.map(item => [item.id, item]));
+    const saved = loadJSON(PROJECT_KEY, []);
+    const previous = new Map((Array.isArray(saved) ? saved : []).map(item => [item.id, item]));
     state.projects = rows.map(row => {
       const old = previous.get(row.id) || {};
       return {
@@ -1163,84 +1234,85 @@
     renderProjects();
     renderWorkspace();
   }
+  const loadingHistory = new WeakMap();
   async function loadConversationMessages(conv) {
-    if (!conv || !conv.sessionId || conv.messagesLoaded) return conv;
-    if (conv.messages && conv.messages.length) { conv.messagesLoaded = true; return conv; }
-    try {
+    if (conv.messagesLoaded || !conv.sessionId || !conv.serverMessageCount) return true;
+    if (loadingHistory.has(conv)) return loadingHistory.get(conv);
+    const token = state.token;
+    const load = async () => {
       const res = await fetch(API + '/sessions/' + conv.sessionId + '/messages', {
-        headers: { Authorization: 'Bearer ' + state.token }
+        headers: { Authorization: 'Bearer ' + token }
       });
-      if (res.ok) {
-        const rows = await res.json();
-        conv.messages = rows.map(item => ({
-          role: item.role,
-          content: stripProtocolMarkers(item.content),
-          citations: Array.isArray(item.citations) ? item.citations : [],
-          time: Date.parse(item.created_at) || now()
-        }));
-        conv.serverMessageCount = conv.messages.length;
-        conv.messagesLoaded = true;
-        saveState();
-      } else if (res.status === 404) {
-        conv.serverMessageCount = 0;
-        conv.messagesLoaded = true;
+      if (token !== state.token) return false;
+      if (res.status === 401) return requireLogin(conv.mode, modes[conv.mode].input.value);
+      if (!res.ok) throw new Error('无法读取原会话');
+      const rows = await res.json();
+      if (!rows.length || token !== state.token) throw new Error('未读到历史消息');
+      conv.messages = rows.map(item => ({
+        role: item.role, content: stripProtocolMarkers(item.content),
+        citations: Array.isArray(item.citations) ? item.citations : [],
+        time: Date.parse(item.created_at) || now()
+      }));
+      conv.serverMessageCount = rows.length;
+      conv.messagesLoaded = true;
+      saveState();
+      return true;
+    };
+    const promise = load().catch(() => {
+      if (!interrupted && token === state.token && activeConversation(conv.mode) === conv) {
+        alert('历史消息暂时无法读取。请确认当前账号，重新打开原会话再试。');
       }
-    } catch (error) {
-      console.error(error);
-    }
-    return conv;
+      return false;
+    }).finally(() => loadingHistory.delete(conv));
+    loadingHistory.set(conv, promise);
+    return promise;
   }
   async function loadSessionsFromServer() {
     await ensureToken();
-    const res = await fetch(API + '/sessions/', { headers: { Authorization: 'Bearer ' + state.token } });
-    if (res.status === 401) { await ensureToken(true); return loadSessionsFromServer(); }
-    if (!res.ok) return;
+    const token = state.token;
+    const res = await fetch(API + '/sessions/', { headers: { Authorization: 'Bearer ' + token } });
+    if (token !== state.token) return;
+    if (res.status === 401) return requireLogin();
+    if (!res.ok) throw new Error('历史列表加载失败，请刷新重试');
     const rows = await res.json();
-    const byId = new Map(state.conversations.map(conv => [conv.id, conv]));
-    rows.forEach(row => {
-      const existing = byId.get(row.id);
-      const inferredMode = existing?.mode || (row.project_id ? 'work' : (state.sessionModes[row.id] || 'chat'));
-      if (existing) {
-        existing.sessionId = row.id;
-        existing.projectId = row.project_id || null;
-        existing.title = row.title || existing.title || '未命名对话';
-        existing.createdAt = Date.parse(row.created_at) || existing.createdAt;
-        existing.updatedAt = Date.parse(row.updated_at) || existing.updatedAt;
-        existing.serverMessageCount = row.message_count || 0;
-        if (existing.messages && existing.messages.length) existing.messagesLoaded = true;
-      } else {
-        state.conversations.push({
-          id: row.id, sessionId: row.id, mode: inferredMode,
-          projectId: row.project_id || null, title: row.title || '未命名对话',
-          pinned: false, createdAt: Date.parse(row.created_at) || now(),
-          updatedAt: Date.parse(row.updated_at) || now(), messages: [],
-          messagesLoaded: false, serverMessageCount: row.message_count || 0
-        });
-        state.sessionModes[row.id] = inferredMode;
-      }
+    const cached = loadJSON(CONV_KEY, null) || loadJSON(LEGACY_CONV_KEY, []);
+    const byId = new Map((Array.isArray(cached) ? cached : []).map(conv => [conv.id, conv]));
+    // Only IDs returned for the authenticated owner may appear. Reload messages on open.
+    state.conversations = rows.map(row => {
+      const old = byId.get(row.id);
+      const mode = row.project_id ? 'work' : row.mode || state.sessionModes[row.id] || old?.mode || 'chat';
+      state.sessionModes[row.id] = mode;
+      return {
+        id: row.id, sessionId: row.id, mode,
+        projectId: row.project_id || null, title: row.title || '未命名对话',
+        pinned: Boolean(old?.pinned), createdAt: Date.parse(row.created_at) || now(),
+        updatedAt: Date.parse(row.updated_at) || now(), messages: [],
+        messagesLoaded: false, serverMessageCount: row.message_count || 0
+      };
     });
+    for (const mode of ['chat', 'work']) {
+      if (activeConversation(mode)?.mode !== mode) state.active[mode] = null;
+    }
     localStorage.setItem(SESSION_MODES_KEY, JSON.stringify(state.sessionModes));
     saveState();
     renderHistory(state.currentView === 'work' ? 'work' : 'chat');
     renderProjects();
   }
-    async function createServerSession(projectId = null, title = '') {
+  async function createServerSession(projectId, title, mode, draft) {
     await ensureToken();
     const params = new URLSearchParams();
     if (projectId) params.set('project_id', projectId);
+    params.set('mode', mode);
     if (title) params.set('title', title);
     const url = API + '/sessions/' + (params.toString() ? '?' + params.toString() : '');
-    let res = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' }, body: '{}' });
-    if (res.status === 401) {
-      await ensureToken(true);
-      res = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' }, body: '{}' });
-    }
+    const res = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' }, body: '{}' });
+    if (res.status === 401) return requireLogin(mode, draft);
     if (!res.ok) throw new Error('创建会话失败');
     return (await res.json()).id;
   }
-  async function ensureConversationSession(conv) {
+  async function ensureConversationSession(conv, draft) {
     if (conv.sessionId) return conv.sessionId;
-    const sessionId = await createServerSession(conv.projectId || null, conv.title || '');
+    const sessionId = await createServerSession(conv.projectId || null, conv.title || '', conv.mode, draft);
     const oldId = conv.id;
     conv.id = sessionId;
     conv.sessionId = sessionId;
@@ -1282,6 +1354,7 @@
     syncOverlay();
   }
   function show(name) {
+    if (interrupted && name !== 'login') name = 'login';
     state.currentView = name;
     renderProjects();
     const titles = { chat: '对话', work: '工作', functions: '功能', papers: '论文速递', settings: '设置', appearance: '外观', login: '登录', library: '资料库', workspace: '工作空间', project: '项目' };
@@ -1305,7 +1378,8 @@
       renderMode(name);
       const active = activeConversation(name);
       if (active && active.sessionId && !active.messagesLoaded && (active.serverMessageCount || 0) > 0) {
-        loadConversationMessages(active).then(() => {
+        loadConversationMessages(active).then(ok => {
+          if (!ok || activeConversation(name) !== active) return;
           renderMode(name);
           renderHistory(name);
           renderProjects();
@@ -1325,7 +1399,7 @@
     if (mode === 'work') setWorkTool(null);
     show(mode);
     const existing = activeConversation(mode);
-    if (existing && existing.messages.length === 0 && (existing.projectId || null) === projectId) {
+    if (existing && !existing.sessionId && existing.messages.length === 0 && (existing.projectId || null) === projectId) {
       modes[mode].input.focus();
       return;
     }
@@ -1497,6 +1571,10 @@
     let conv = activeConversation(mode);
     if (!conv) return;
     cfg.send.disabled = true;
+    if (!await loadConversationMessages(conv) || activeConversation(mode) !== conv) {
+      cfg.send.disabled = false;
+      return;
+    }
     cfg.input.value = '';
     if (conv.title === '新对话') conv.title = truncate(text, 28);
     const userMessage = { role: 'user', content: text, time: now() };
@@ -1554,7 +1632,7 @@
     };
     cfg.messages.scrollTop = cfg.messages.scrollHeight;
     try {
-      await ensureConversationSession(conv);
+      await ensureConversationSession(conv, text);
       const project = conv.projectId ? state.projects.find(item => item.id === conv.projectId) : null;
       const projectFileIds = mode === 'work' && project ? (project.files || []).map(file => file.id).filter(Boolean) : [];
       const attachmentIds = (state.attachments[mode] || []).map(file => file.id).filter(Boolean);
@@ -1642,28 +1720,22 @@
         return { citations: localCitations, protocolDone: localDone };
       };
       streamAbort = new AbortController();
-      let res = await fetch(API + '/chat/stream', {
+      const res = await fetch(API + '/chat/stream', {
         method: 'POST',
         headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
         signal: streamAbort.signal
       });
-      if (res.status === 401 || res.status === 404) {
-        if (res.status === 401) await ensureToken(true);
-        const newSession = await createServerSession(conv.projectId || null, conv.title || '');
-        const oldId = conv.id;
-        conv.id = newSession;
-        conv.sessionId = newSession;
-        if (state.active[mode] === oldId) state.active[mode] = newSession;
+      if (res.status === 401) return requireLogin(mode, text);
+      if (res.status === 404) {
+        conv.messages = conv.messages.filter(item => item !== userMessage);
         saveState();
-        payload.session_id = conv.sessionId;
-        streamAbort = new AbortController();
-        res = await fetch(API + '/chat/stream', {
-          method: 'POST',
-          headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-          signal: streamAbort.signal
-        });
+        if (activeConversation(mode) === conv) {
+          renderMode(mode);
+          cfg.input.value = text;
+        }
+        alert('原对话暂时不可用。请核对账号或稍后重试，系统已保留原会话编号。');
+        return;
       }
       if (!res.ok || !res.body) throw new Error('对话接口不可用');
       let { citations, protocolDone } = await consumeStream(res);
@@ -1731,6 +1803,7 @@
       };
       applyFinalState(citations, protocolDone);
     } catch (error) {
+      if (interrupted) return;
       clearAction();
       live.bubble.classList.remove('thinking');
       if (userCanceled || (error && error.name === 'AbortError')) {
@@ -1750,7 +1823,7 @@
   $$('[data-nav]').forEach(el => el.addEventListener('click', event => {
     event.preventDefault();
     const target = el.dataset.nav;
-    if (target === 'login' && !state.isGuest) {
+    if (target === 'login' && !state.isGuest && !interrupted) {
       logoutToLogin();
       return;
     }
@@ -1869,34 +1942,42 @@
     if (loginError) { loginError.style.display = 'none'; loginError.textContent = ''; }
   }
   async function finishAuth(data) {
-    const guestToken = sessionStorage.getItem(TOKEN_KEY);
+    const guestToken = state.isGuest && sessionStorage.getItem(TOKEN_KEY);
+    if (guestToken && guestToken !== data.access_token) {
+      // A successful registration must be retried as a login if the claim request fails.
+      if (authMode === 'register') setAuthMode('login');
+      const claim = await fetch(API + '/auth/claim', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + data.access_token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ guest_token: guestToken })
+      });
+      if (!claim.ok) {
+        if (claim.status !== 401 || !confirm('游客凭据已过期，无法迁移游客记录。仍要登录正式账号吗？')) {
+          throw new Error('游客记录未能迁移，已保留原登录信息。请重试登录。');
+        }
+      }
+    }
+    const resume = interrupted?.userId === data.user_id ? interrupted : null;
+    loginPassword.value = '';
+    interrupted = null;
     state.token = data.access_token;
     saveToken(state.token, true);
+    sessionStorage.removeItem('user');
     state.isGuest = false;
     state.conversations = [];
-    state.active = { chat: null, work: null };
+    state.active = resume?.active || { chat: null, work: null };
     state.projects = [];
     state.attachments = { chat: [], work: [] };
-    localStorage.setItem(CONV_KEY, '[]');
-    localStorage.setItem(ACTIVE_KEY, JSON.stringify(state.active));
-    localStorage.setItem(PROJECT_KEY, '[]');
-    if (guestToken && guestToken !== state.token) {
-      try {
-        await fetch(API + '/auth/claim', {
-          method: 'POST',
-          headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ guest_token: guestToken })
-        });
-      } catch (_) {}
-    }
-    saveUserRecord({ id: data.user_id, display_name: data.display_name });
     await loadUserProfile();
     await loadProjectsFromServer();
     await loadSessionsFromServer();
     updateAuthNav();
-    show('chat');
+    const mode = resume?.mode === 'work' ? 'work' : 'chat';
+    show(mode);
+    if (resume?.text) modes[mode].input.value = resume.text;
   }
   async function logoutToLogin() {
+    interrupted = null;
+    for (const cfg of Object.values(modes)) cfg.input.value = '';
     clearToken();
     state.token = null;
     state.isGuest = true;
@@ -1908,10 +1989,12 @@
     state.sessionModes = {};
     setWorkTool(null);
     localStorage.removeItem(CONV_KEY);
+    localStorage.removeItem(LEGACY_CONV_KEY);
     localStorage.removeItem(ACTIVE_KEY);
     localStorage.removeItem(PROJECT_KEY);
     localStorage.removeItem(SESSION_MODES_KEY);
     localStorage.removeItem('user');
+    sessionStorage.removeItem('user');
     updateProfileUI();
     updateAuthNav();
     show('login');
@@ -1961,6 +2044,7 @@
   if (guestLoginBtn) guestLoginBtn.addEventListener('click', async () => {
     guestLoginBtn.disabled = true;
     try {
+      if (interrupted) await logoutToLogin();
       await ensureToken();
       await loadUserProfile();
       await loadProjectsFromServer();
@@ -2073,23 +2157,22 @@
     else if (!ui.secondary.classList.contains('collapsed') && !ui.secondary.classList.contains('hidden')) ui.secondary.classList.add('open');
     syncOverlay();
   });
+  window.addEventListener('storage', event => {
+    if (event.key === TOKEN_KEY && event.newValue !== state.token) location.reload();
+  });
   setPrimaryCollapsed(true);
-  if (state.token) {
-    try { await loadUserProfile(); await loadProjectsFromServer(); await loadSessionsFromServer(); } catch (error) { console.error(error); }
+  try {
+    await ensureToken();
+    await loadUserProfile();
+    await loadProjectsFromServer();
+    await loadSessionsFromServer();
     updateAuthNav();
     show('chat');
-  } else {
-    try {
-      await ensureToken();
-      await loadUserProfile();
-      await loadProjectsFromServer();
-      await loadSessionsFromServer();
-      updateAuthNav();
-      show('chat');
-    } catch (error) {
-      console.error(error);
-      updateProfileUI();
+  } catch (error) {
+    if (!interrupted) {
       show('login');
+      loginError.textContent = '暂时无法加载账号和历史记录，请刷新重试。';
+      loginError.style.display = 'block';
     }
   }
   if (innerWidth <= 900) setSecondaryOpen(false);

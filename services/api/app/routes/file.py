@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.services.site_usage import record_activity
 from app.database import get_db
 from app.deps import get_owned
 from app.models.file import File
@@ -60,6 +61,7 @@ async def upload_file(request: Request, file: UploadFile, db: AsyncSession = Dep
     )
     db.add(rec)
     await db.commit()
+    await record_activity("uploads")
     await db.refresh(rec)
     return _out(rec)
 

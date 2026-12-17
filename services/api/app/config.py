@@ -25,6 +25,7 @@ class Settings(BaseSettings):
 
     # Database
     database_url: str
+    analytics_admin_ids: str = ""  # comma-separated existing account IDs, deny by default
 
     # OpenClaw Agent
     openclaw_base_url: str = "http://127.0.0.1:18789/v1"

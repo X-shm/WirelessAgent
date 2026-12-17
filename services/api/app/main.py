@@ -9,6 +9,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.limiter import limiter
+from app.services.monitoring import measure_request, monitor, probe_database
+from fastapi.responses import JSONResponse
 from slowapi.errors import RateLimitExceeded
 from slowapi import _rate_limit_exceeded_handler
 from app.database import engine
@@ -29,37 +31,32 @@ else:
     digest_router = None
 
 
-async def _ensure_columns() -> None:
-    """create_all 不会给已有表补列；对运行必需的空缺列做自愈。"""
-    from sqlalchemy import text
+def _ensure_columns(conn):
+    """Only add nullable columns. Refuse to start with an incompatible schema."""
+    from sqlalchemy import inspect, text
 
-    async with engine.connect() as conn:
-        try:
-            await conn.execute(text("SELECT tool_calls FROM messages WHERE 1=0"))
-        except Exception:
-            await conn.rollback()
-            try:
-                async with engine.begin() as alter:
-                    await alter.execute(text("ALTER TABLE messages ADD COLUMN tool_calls JSON"))
-            except Exception:
-                pass
+    inspector = inspect(conn)
+    guard = "IF NOT EXISTS " if conn.dialect.name == "postgresql" else ""
+    for table, column, datatype in (
+        ("messages", "tool_calls", "JSON"),
+        ("sessions", "mode", "VARCHAR(8)"),
+    ):
+        if column not in {c["name"] for c in inspector.get_columns(table)}:
+            conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {guard}{column} {datatype}"))
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: create tables (dev convenience; production uses Alembic migrations)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    try:
-        await _ensure_columns()
-    except Exception:
-        pass
+        await conn.run_sync(_ensure_columns)
+    sampler = asyncio.create_task(monitor.run())
     maintenance = asyncio.create_task(maintain_protocol_runs())
     warmup = asyncio.create_task(warm_protocol_retriever())
     try:
         yield
     finally:
-        for task in (warmup, maintenance):
+        for task in (sampler, warmup, maintenance):
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
@@ -78,6 +75,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # Auth middleware (must be before CORS to process auth headers)
 app.middleware("http")(auth_middleware)
+app.middleware("http")(measure_request)
 
 # CORS
 app.add_middleware(
@@ -106,6 +104,15 @@ if digest_router is not None:
 @app.get("/api/health")
 async def health():
     return {"status": "ok", "app": settings.app_name}
+
+@app.get("/api/health/ready")
+async def ready():
+    try:
+        await asyncio.wait_for(probe_database(), timeout=3)
+    except Exception:
+        return JSONResponse({"ready": False}, status_code=503, headers={"Cache-Control": "no-store"})
+    return JSONResponse({"ready": True}, headers={"Cache-Control": "no-store"})
+
 
 @app.get("/library", include_in_schema=False)
 async def library_page():
