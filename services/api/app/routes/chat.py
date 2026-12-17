@@ -26,6 +26,7 @@ from app.services.protocol_run import stop_protocol_worker, stream_protocol_requ
 from app.services.protocol_run_store import read_run, request_cancel
 from app.agent.orchestrator import run_agent_stream
 from app.config import settings
+from app.services.site_usage import record_activity
 from app.limiter import limiter
 from pydantic import BaseModel, Field
 
@@ -189,6 +190,7 @@ async def _start_protocol(req, user_id, files, message_text, user_msg, db):
         if run is None:
             raise
         return existing(run)
+    await record_activity("work")
     return _protocol_response(request_id, key=req.api_key)
 
 
@@ -227,6 +229,8 @@ async def chat_stream(req: ChatRequest, request: Request, db: AsyncSession = Dep
     user_id = request.state.user_id
     session = await _get_session(req.session_id, user_id, db)
 
+    if session.mode is None:
+        session.mode = "work" if session.project_id or req.mode == "work" else "chat"
     files: list[File] = []
     requested_ids = list(dict.fromkeys(req.file_ids))[:8]
     if requested_ids:
@@ -241,6 +245,7 @@ async def chat_stream(req: ChatRequest, request: Request, db: AsyncSession = Dep
         return await _start_protocol(req, user_id, files, message_text, user_msg, db)
     db.add(user_msg)
     await db.commit()
+    await record_activity("work" if req.mode == "work" else "chat")
 
     # 取短期历史（含刚保存的用户消息）
     result = await db.execute(

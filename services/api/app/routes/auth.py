@@ -11,7 +11,10 @@ from app.models.project import Project
 from app.models.file import File
 from app.models.library_file import LibraryFile
 from app.models.task import Task
+from app.models.protocol_run import ProtocolRun
+from app.models.memory import Memory
 from app.config import settings
+from app.services.site_usage import is_admin, record
 from jose import jwt
 from pydantic import BaseModel, EmailStr
 from datetime import datetime, timedelta
@@ -72,7 +75,9 @@ async def register(req: RegisterRequest, db: AsyncSession = Depends(get_db)):
     await db.refresh(user)
 
     token = create_token(user)
-    return TokenResponse(access_token=token, user_id=user.id, display_name=user.display_name, is_guest=False)
+    response = TokenResponse(access_token=token, user_id=user.id, display_name=user.display_name)
+    await record(db, "register", user.id)
+    return response
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -83,7 +88,9 @@ async def login(req: LoginRequest, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
     token = create_token(user)
-    return TokenResponse(access_token=token, user_id=user.id, display_name=user.display_name, is_guest=False)
+    response = TokenResponse(access_token=token, user_id=user.id, display_name=user.display_name)
+    await record(db, "login", user.id)
+    return response
 
 
 class GuestRequest(BaseModel):
@@ -99,6 +106,7 @@ class ProfileOut(BaseModel):
     email: str
     display_name: str
     is_guest: bool = False
+    can_view_usage: bool = False
 
 
 @router.get("/me", response_model=ProfileOut)
@@ -111,6 +119,7 @@ async def get_me(request: Request, db: AsyncSession = Depends(get_db)):
         user_id=user.id,
         email=user.email,
         display_name=user.display_name,
+        can_view_usage=is_admin(user),
         is_guest=user.email.endswith("@anonymous.local"),
     )
 
@@ -131,6 +140,7 @@ async def update_me(req: ProfileUpdate, request: Request, db: AsyncSession = Dep
         user_id=user.id,
         email=user.email,
         display_name=user.display_name,
+        can_view_usage=is_admin(user),
         is_guest=user.email.endswith("@anonymous.local"),
     )
 
@@ -159,11 +169,11 @@ async def change_password(req: ChangePasswordRequest, request: Request, db: Asyn
 async def guest(db: AsyncSession = Depends(get_db)):
     """Create a temporary guest user and return a token."""
     import uuid
-    guest_id = str(uuid.uuid4())[:8]
+    guest_id = uuid.uuid4().hex
     user = User(
         email=f"guest-{guest_id}@anonymous.local",
         password_hash=hash_password(uuid.uuid4().hex),
-        display_name=f"Guest-{guest_id}",
+        display_name=f"Guest-{guest_id[:8]}",
     )
     db.add(user)
     await db.commit()
@@ -190,8 +200,11 @@ async def claim_guest_data(req: ClaimRequest, request: Request, db: AsyncSession
     if not guest_user or not guest_user.email.endswith("@anonymous.local"):
         raise HTTPException(status_code=400, detail="仅支持迁移游客数据")
 
+    target = await db.get(User, request.state.user_id)
+    if not target or target.email.endswith("@anonymous.local"):
+        raise HTTPException(status_code=403, detail="请先登录正式账号")
     migrated = 0
-    for model in (Session, Project, File, LibraryFile, Task):
+    for model in (Session, Project, File, LibraryFile, Task, ProtocolRun, Memory):
         result = await db.execute(
             update(model).where(model.user_id == guest_id).values(user_id=request.state.user_id)
         )

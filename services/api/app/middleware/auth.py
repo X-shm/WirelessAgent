@@ -5,7 +5,7 @@ from app.config import settings
 from jose import jwt, JWTError
 
 # Paths that don't require authentication
-PUBLIC_PATHS = {"/api/auth/guest", "/api/auth/login", "/api/auth/register", "/api/health", "/docs", "/openapi.json", "/redoc"}
+PUBLIC_PATHS = {"/api/health/ready", "/api/analytics/login", "/api/analytics/visit", "/api/auth/guest", "/api/auth/login", "/api/auth/register", "/api/health", "/docs", "/openapi.json", "/redoc"}
 
 
 async def auth_middleware(request: Request, call_next):
@@ -24,6 +24,10 @@ async def auth_middleware(request: Request, call_next):
     token = auth_header.split(" ", 1)[1]
     try:
         payload = jwt.decode(token, settings.secret_key, algorithms=[settings.jwt_algorithm])
+        if payload.get("scope") == "monitor" and request.url.path not in {
+            "/api/analytics/monitor", "/api/analytics/summary"
+        }:
+            return JSONResponse(status_code=403, content={"detail": "Monitoring token only"})
         request.state.user_id = payload.get("sub")
         request.state.user_email = payload.get("email")
     except JWTError:

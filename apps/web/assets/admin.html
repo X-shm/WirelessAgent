@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>管理员监控后台 · WirelessAgent</title>
+<link rel="stylesheet" href="admin.css?v=1">
+</head>
+<body>
+<div id="login" hidden>
+  <form id="auth">
+    <div class="brand"><span>W</span>WirelessAgent</div>
+    <h1>管理员登录</h1>
+    <p>使用已获监控权限的 WirelessAgent 账号。</p>
+    <label>邮箱<input name="email" type="email" autocomplete="username" required></label>
+    <label>密码<input name="password" type="password" autocomplete="current-password" maxlength="72" required></label>
+    <button class="primary" type="submit">登录监控后台</button>
+    <button id="workspace" type="button" hidden>使用当前工作台账号</button>
+    <div id="message" role="alert"></div>
+  </form>
+</div>
+<div id="shell" hidden>
+  <aside>
+    <div class="brand"><span>W</span>WirelessAgent</div>
+    <div class="caption">管理控制台</div>
+    <nav id="nav" aria-label="后台导航"></nav>
+    <div class="side-bottom">
+      <div id="demo" hidden><strong>本地演示</strong><p>当前为模拟数据</p><button id="simulate">模拟接口异常</button></div>
+      <button data-do="help" id="help"></button>
+      <div class="profile"><div id="avatar"></div><div><b id="name"></b><small>管理员</small></div><button id="exit" aria-label="退出后台" title="退出后台"></button></div>
+    </div>
+  </aside>
+  <main>
+    <header>
+      <div id="title"><span>WirelessAgent</span><h1 id="heading">实时概览</h1></div>
+      <div class="controls">
+        <span id="previewLabel" hidden>模拟数据</span>
+        <span id="live" role="status"></span>
+        <button id="auto" title="切换自动刷新"></button>
+        <button id="reload" title="立即刷新" aria-label="立即刷新"></button>
+        <button id="bell" title="告警中心" aria-label="告警中心"></button>
+      </div>
+    </header>
+    <div id="bar" hidden role="alert"></div>
+    <div id="content"></div>
+    <footer><span id="stamp"></span><span id="footnote">北京时间 · 数据按自然日统计</span></footer>
+  </main>
+</div>
+<dialog id="guide">
+  <div class="row"><h2>统计口径</h2><button data-do="close">关闭</button></div>
+  <h3>谁算在线？</h3>
+  <p>工作台前台标签页每 30 秒发送一次心跳。最近 90 秒内有心跳的登录账号按账号去重，游客按浏览器去重。退出或关闭页面后可能短暂保留。打开监控后台本身不发送工作台心跳。</p>
+  <h3>访问与登录</h3>
+  <p>主页每次打开或刷新记一次访问。独立访客按浏览器去重，清缓存、跨设备和请求拦截都会影响估算。登录账号按成功登录工作台的正式账号去重，注册、游客与后台登录另计。不同日期的人数不能直接相加。</p>
+  <h3>功能与系统</h3>
+  <p>对话和工作按服务端已接收并存储的用户消息计次，无论模型是否最终回答。上传包括成功提交的附件和资料库文件。功能统计从启用采集起计算。</p>
+  <p>接口数据按当前 API 进程最近 5 分钟统计，响应耗时计算至响应头返回，错误统计 HTTP 5xx。系统资源、采样历史和告警按当前服务进程展示。多进程部署时，轮询可能切换进程。重启会清除进程内样本和告警记录。</p>
+</dialog>
+<script src="admin.js?v=1"></script>
+</body>
+</html>
