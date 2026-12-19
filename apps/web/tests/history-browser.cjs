@@ -32,7 +32,7 @@ async function scenario(browser, failure) {
     if (p === '/api/auth/guest') { auth = 'guest'; expired = false; return reply({access_token:'guest'}); }
     if (p === '/api/auth/login') { expired = false; return reply({access_token:token,user_id:userId,display_name:'User'}); }
     if (expired) return reply({},401);
-    if (p === '/api/auth/me') return reply({user_id:userId,email:'a@example.org',display_name:'User'});
+    if (p === '/api/auth/me') return reply({is_guest:failure === 'guest',user_id:userId,email:'a@example.org',display_name:'User'});
     if (p === '/api/projects/') return reply([]);
     if (p === '/api/sessions/' && req.method() === 'GET') return reply(auth === 'guest' ? [] : [{id:original,title:'旧会话',message_count:1}]);
     if (p === '/api/sessions/') return reply({id:randomUUID()});
@@ -54,6 +54,20 @@ async function scenario(browser, failure) {
   await page.locator('.history-entry').first().click();
   await page.locator('#chatMessages').getByText('已有回复').waitFor();
   const input = page.locator('#view-chat textarea');
+  if (failure === 'guest') {
+    for (let i = 1; i <= 11; i++) {
+      await input.fill('消息 ' + i);
+      await page.locator('#view-chat .send').click();
+      await page.locator('#chatMessages').getByText('接着聊').nth(i - 1).waitFor();
+      assert.equal(await page.getByText('继续游客模式').count(), 0);
+    }
+    const sent = calls.filter(([p]) => p === '/api/chat/stream');
+    assert.equal(sent.length, 11);
+    assert.ok(sent.every(([, ,body]) => JSON.parse(body).session_id === original));
+    assert.deepEqual(errors, []);
+    await page.close();
+    return;
+  }
   await input.fill('继续之前的讨论');
   await page.locator('#view-chat .send').click();
   await page.waitForLoadState('networkidle');
@@ -83,7 +97,7 @@ async function scenario(browser, failure) {
 (async () => {
   const browser = await chromium.launch({executablePath:process.env.CHROME_PATH});
   try {
-    for (const kind of ['expired','missing','mid-send']) {
+    for (const kind of ['expired','missing','mid-send','guest']) {
       try { await scenario(browser,kind); console.log(kind,'PASS'); }
       catch (error) { console.error(kind,error.message); process.exitCode=1; }
     }

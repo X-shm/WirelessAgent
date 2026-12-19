@@ -1143,52 +1143,6 @@
     if (settingsLogin) settingsLogin.textContent = state.isGuest ? '去登录' : '切换账号';
     updateProfileUI();
   }
-  function bumpGuestMessageCount() {
-    if (!state.isGuest) return;
-    const key = 'wa_guest_message_count';
-    const shownKey = 'wa_guest_prompt_shown';
-    const count = Number(sessionStorage.getItem(key) || '0') + 1;
-    sessionStorage.setItem(key, String(count));
-    if (count >= 10 && sessionStorage.getItem(shownKey) !== '1') {
-      sessionStorage.setItem(shownKey, '1');
-      showGuestLoginPrompt();
-    }
-  }
-  function showGuestLoginPrompt() {
-    const backdrop = document.createElement('div');
-    backdrop.className = 'modal-backdrop open';
-    const modal = document.createElement('div');
-    modal.className = 'modal';
-    modal.style.width = 'min(380px, 100%)';
-    const head = document.createElement('div');
-    head.className = 'modal-head';
-    head.innerHTML = '<div><div class="settings-title">登录后可保存聊天数据</div><p>你已连续使用游客模式，登录或注册后数据将长期保存。</p></div>';
-    const close = document.createElement('button');
-    close.className = 'close-btn';
-    close.textContent = '×';
-    head.appendChild(close);
-    const actions = document.createElement('div');
-    actions.style.display = 'grid';
-    actions.style.gap = '10px';
-    actions.style.marginTop = '16px';
-    const login = document.createElement('button');
-    login.className = 'primary-btn';
-    login.textContent = '登录 / 注册';
-    login.addEventListener('click', () => { backdrop.remove(); show('login'); });
-    const guest = document.createElement('button');
-    guest.className = 'secondary-btn';
-    guest.style.height = '38px';
-    guest.textContent = '继续游客模式';
-    guest.addEventListener('click', () => backdrop.remove());
-    actions.appendChild(login);
-    actions.appendChild(guest);
-    modal.appendChild(head);
-    modal.appendChild(actions);
-    backdrop.appendChild(modal);
-    document.body.appendChild(backdrop);
-    close.addEventListener('click', () => backdrop.remove());
-    backdrop.addEventListener('click', event => { if (event.target === backdrop) backdrop.remove(); });
-  }
   async function loadUserProfile() {
     if (!state.token) {
       state.user = { display_name: '游客', email: '' };
@@ -1588,7 +1542,6 @@
     cfg.menuBtn.disabled = false;
     renderHistory(mode);
     renderProjects();
-    bumpGuestMessageCount();
     const live = appendMessage(cfg.messages, { role: 'assistant', content: '正在思考…', time: null }, { statusText: '思考中', thinking: true });
     const startedAt = performance.now();
     let answer = '';
