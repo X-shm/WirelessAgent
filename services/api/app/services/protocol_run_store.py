@@ -202,6 +202,8 @@ async def _write_log(db, run, status, error_kind, answer, citations):
         retrieval["scope"] = stages["scope"]["value"]
     if stages.get("decompose", {}).get("value"):
         retrieval["sub_queries"] = stages["decompose"]["value"]
+    if prepared.get("cache_hit"):
+        retrieval["cache_hit"] = True
     log = await db.get(ProtocolSearchLog, run.request_id)
     log.status = status if status in {"complete", "search_failed", "generation_interrupted"} else (
         "generation_interrupted" if answer else "search_failed"

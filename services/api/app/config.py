@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     protocol_aux_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     protocol_aux_model: str = "qwen-flash"
     protocol_aux_api_key: SecretStr = SecretStr("")
+    protocol_qa_cache_enabled: bool = True
+    protocol_qa_cache_backend: str = "db"
+    protocol_qa_cache_ttl_seconds: int = 7 * 86400
 
     # Skills
     skills_base_path: str = str(Path(__file__).resolve().parent.parent.parent.parent)
