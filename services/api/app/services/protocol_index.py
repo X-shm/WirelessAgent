@@ -291,9 +291,13 @@ async def embed_protocol_query(query: str, http: httpx.AsyncClient, api_key: str
 
 
 async def embed_protocol_queries(queries: list[str], http: httpx.AsyncClient, api_key: str):
-    cleaned = [q.strip() for q in queries if isinstance(q, str) and q.strip()]
-    if not cleaned:
+    if not queries:
         raise ValueError("At least one nonempty query is required")
+    cleaned = []
+    for q in queries:
+        if not isinstance(q, str) or not q.strip():
+            raise ValueError("Every query in batch embedding must be a nonempty string")
+        cleaned.append(q.strip())
     if len(cleaned) == 1:
         return np.asarray([await embed_protocol_query(cleaned[0], http, api_key)], dtype=np.float32)
     if not api_key.strip():
@@ -309,6 +313,8 @@ async def embed_protocol_queries(queries: list[str], http: httpx.AsyncClient, ap
     data = payload["data"]
     if payload.get("model") != MODEL or len(data) != len(cleaned):
         raise ValueError("Qwen returned an unexpected batch embedding response")
+    if any(not isinstance(row, dict) or type(row.get("index")) is not int for row in data):
+        raise ValueError("Qwen batch embedding indices are invalid")
     ordered = sorted(data, key=lambda row: row["index"])
     if [row["index"] for row in ordered] != list(range(len(cleaned))):
         raise ValueError("Qwen batch embedding indices are invalid")

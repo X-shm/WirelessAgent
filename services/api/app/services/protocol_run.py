@@ -23,6 +23,7 @@ from app.services.protocol_chat import (
     retrieve_protocol_evidence,
     rewrite_and_route_chinese_query,
 )
+from app.services.protocol_decompose import should_decompose_query
 from app.services.protocol_index import open_protocol_index
 from app.services.protocol_retrieval import CONTEXT_TOP_K, ProtocolRerankError, retrieval_parameters
 from app.services.protocol_scope import ProtocolScopeUnavailable, requested_protocol_scope
@@ -317,6 +318,9 @@ async def _execute(run, key, handle):
                     async with _slots:
                         if ("embedding" in run.attempts and "scope" not in run.attempts
                                 and requested_protocol_scope(run.inputs["query"])):
+                            raise StageError("configuration_changed")
+                        if ("embedding" in run.attempts and "decompose" not in run.attempts
+                                and should_decompose_query(run.inputs["query"])):
                             raise StageError("configuration_changed")
                         prepared = await _step(run, "prompt", partial(_prepare_prompt, run, key))
                         citations = await _answer(run, prepared, key)
