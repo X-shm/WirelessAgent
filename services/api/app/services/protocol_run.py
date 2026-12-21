@@ -17,6 +17,12 @@ from anyio.to_thread import run_sync
 from app.services.chroma_service import chroma
 from app.services.openclaw_client import openclaw
 from app.services.protocol_attachment import extract_protocol_attachment
+from app.services.protocol_cache import (
+    build_cache_key,
+    is_cacheable_request,
+    lookup_protocol_cache,
+    save_protocol_cache,
+)
 from app.services.protocol_chat import (
     ProtocolCitations,
     load_protocol_passages,
@@ -142,6 +148,22 @@ async def _prepare_prompt(run, key=None):
     if indexed["parameters"] != retrieval_parameters():
         raise StageError("configuration_changed")
     raw_query = run.inputs["query"]
+    cache_key = None
+    if is_cacheable_request(run.inputs, key):
+        cache_key = build_cache_key(raw_query, indexed=indexed, inputs=run.inputs)
+        if cache_key:
+            cached = await make_step("cache_lookup", partial(lookup_protocol_cache, cache_key))
+            if isinstance(cached, dict) and cached.get("answer") and cached.get("citations"):
+                return {
+                    "evidence": [],
+                    "prompt": "",
+                    "context_chunk_ids": list(cached.get("context_chunk_ids") or []),
+                    "parameters": indexed["parameters"],
+                    "cache_hit": True,
+                    "cached_answer": cached["answer"],
+                    "cached_citations": cached["citations"],
+                    "cache_key": cache_key,
+                }
     rewritten = await make_step(
         "query_rewrite",
         partial(
@@ -224,6 +246,7 @@ async def _prepare_prompt(run, key=None):
         "context_chunk_ids": [row["chunk_id"] for row in evidence],
         "parameters": result["parameters"],
         **({"insufficient_message": insufficient_message} if insufficient_message else {}),
+        **({"cache_key": cache_key, "cache_indexed": indexed} if cache_key else {}),
     }
 
 
@@ -234,12 +257,23 @@ async def _answer(run, prepared, key):
     if run.inputs.get("base_url") and not key:
         raise StageError("credential")
 
+    if prepared.get("cache_hit"):
+        start = perf_counter()
+        await store.start_stage(run, "generation", remote=False)
+        await store.append_event(run, None)
+        await store.record_generation_dispatch(run, "acknowledged")
+        await store.append_event(run, prepared["cached_answer"])
+        cached_citations = prepared["cached_citations"]
+        await store.save_checkpoint(run, "generation", cached_citations, round((perf_counter() - start) * 1000))
+        return cached_citations
+
     while True:
         await store.start_stage(run, "generation", remote=bool(prepared["evidence"]))
         await store.append_event(run, None)
         start = flush_at = perf_counter()
         renderer = ProtocolCitations(prepared["evidence"])
         buffer = ""
+        answer_parts = []
         emitted = False
         acknowledged = False
         length = 0
@@ -269,6 +303,8 @@ async def _answer(run, prepared, key):
                         if length > _ANSWER_LIMIT:
                             raise StageError("interrupted")
                         buffer += visible
+                        if visible:
+                            answer_parts.append(visible)
                         if buffer and (not emitted or len(buffer) >= 2048 or perf_counter() - flush_at >= 0.35):
                             await store.append_event(run, buffer)
                             buffer, emitted, flush_at = "", True, perf_counter()
@@ -288,7 +324,19 @@ async def _answer(run, prepared, key):
             continue
         if buffer or suffix:
             await store.append_event(run, buffer + suffix)
+            if suffix:
+                answer_parts.append(suffix)
         await store.save_checkpoint(run, "generation", citations, round((perf_counter() - start) * 1000))
+        if prepared.get("cache_key") and citations:
+            await save_protocol_cache(
+                prepared["cache_key"],
+                query=run.inputs["query"],
+                indexed=prepared.get("cache_indexed") or {},
+                model=run.inputs.get("model") or "",
+                answer="".join(answer_parts),
+                citations=citations,
+                context_chunk_ids=prepared.get("context_chunk_ids") or [],
+            )
         return citations
 
 

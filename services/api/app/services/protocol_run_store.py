@@ -11,6 +11,7 @@ from app.models.message import Message, MessageRole
 from app.models.protocol_run import ProtocolCheckpoint, ProtocolEvent, ProtocolRun
 from app.models.protocol_search_log import ProtocolSearchLog
 from app.models.session import Session
+from app.services.protocol_cache import prune_expired_protocol_cache
 from app.services.protocol_scope import format_scope_unavailable
 
 
@@ -202,6 +203,8 @@ async def _write_log(db, run, status, error_kind, answer, citations):
         retrieval["scope"] = stages["scope"]["value"]
     if stages.get("decompose", {}).get("value"):
         retrieval["sub_queries"] = stages["decompose"]["value"]
+    if prepared.get("cache_hit"):
+        retrieval["cache_hit"] = True
     log = await db.get(ProtocolSearchLog, run.request_id)
     log.status = status if status in {"complete", "search_failed", "generation_interrupted"} else (
         "generation_interrupted" if answer else "search_failed"
@@ -298,3 +301,4 @@ async def prune_checkpoints():
             await _delete_checkpoints(db, ids)
             await db.execute(update(ProtocolRun).where(ProtocolRun.request_id.in_(ids)).values(inputs={}, purged_at=now))
         await db.commit()
+    await prune_expired_protocol_cache()
