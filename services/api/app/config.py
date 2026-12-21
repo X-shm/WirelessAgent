@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     protocol_qa_cache_enabled: bool = True
     protocol_qa_cache_backend: str = "db"
     protocol_qa_cache_ttl_seconds: int = 7 * 86400
+    protocol_fallback_web_search_enabled: bool = True
 
     # Skills
     skills_base_path: str = str(Path(__file__).resolve().parent.parent.parent.parent)

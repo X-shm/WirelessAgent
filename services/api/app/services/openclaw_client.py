@@ -88,7 +88,7 @@ class OpenClawClient:
                                         if chunk.get("error") or finish_reason not in (None, "stop"):
                                             raise RuntimeError("Protocol answer generation was interrupted")
                                         completed |= finish_reason == "stop"
-                                    delta = choice.get("delta", {})
+                                    delta = choice.get("delta") or {}
                                     content = delta.get("content", "")
                                     if content:
                                         yielded = True
