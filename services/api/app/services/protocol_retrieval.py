@@ -352,13 +352,15 @@ class ProtocolRetriever:
             positions.update(self.doc_positions.get(doc_id, ()))
         return positions
 
-    def _lexical(self, query, document_ids):
+    def _lexical(self, query, document_ids, *, positive_only=False):
         tokens = TOKEN.findall(_lexical_query(query).lower())
         allowed = self._allowed_positions(document_ids) if document_ids else None
-        return self.bm25.score_top(tokens, self.chunk_ids, BM25_TOP_K, allowed_positions=allowed)
+        return self.bm25.score_top(
+            tokens, self.chunk_ids, BM25_TOP_K, allowed_positions=allowed, positive_only=positive_only,
+        )
 
     def _lexical_multi(self, queries, document_ids):
-        rankings = [self._lexical(q, document_ids) for q in queries]
+        rankings = [self._lexical(q, document_ids, positive_only=True) for q in queries]
         return _merge_rankings(rankings, BM25_TOP_K)
 
     def _is_broad_overview_query(self, query, requested, preferred_specs):
@@ -584,11 +586,16 @@ class ProtocolRetriever:
         if extra_queries:
             all_queries = [query, *extra_queries]
             raw_vectors = await step("embedding", partial(embed_protocol_queries, all_queries, http, api_key), remote=True)
-            vectors = np.asarray(raw_vectors, dtype=np.float32).reshape(-1, DIMENSION)
+            arr = np.asarray(raw_vectors, dtype=np.float32)
+            if arr.size != len(all_queries) * DIMENSION:
+                raise ValueError("Embedding checkpoint shape does not match decomposed query count")
+            vectors = arr.reshape(len(all_queries), DIMENSION)
             dense = await step("dense", partial(run_sync, self._dense_multi, vectors, document_ids))
             bm25 = await step("bm25", partial(run_sync, self._lexical_multi, all_queries, document_ids))
         else:
             vector = await step("embedding", partial(embed_protocol_query, query, http, api_key), remote=True)
+            if np.asarray(vector, dtype=np.float32).shape != (DIMENSION,):
+                raise ValueError("Embedding checkpoint shape does not match single query dimension")
             dense = await step("dense", partial(run_sync, self._dense, vector, document_ids))
             bm25 = await step("bm25", partial(run_sync, self._lexical, query, document_ids))
 
