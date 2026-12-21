@@ -7,8 +7,9 @@ import logging
 import re
 from typing import Protocol
 
-from sqlalchemy import update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.config import settings
 from app.database import async_session
@@ -35,7 +36,7 @@ def normalize_cache_query(query: str) -> str:
     return _WHITESPACE.sub(" ", text).lower()
 
 
-def is_cacheable_request(inputs: dict, api_key: str = "") -> bool:
+def is_cacheable_request(inputs: dict, api_key: str | None = None) -> bool:
     """Only standalone, attachment-free, non-BYOK protocol queries may read/write the shared QA cache."""
     if not settings.protocol_qa_cache_enabled:
         return False
@@ -67,6 +68,7 @@ def build_cache_key(query: str, *, indexed: dict, inputs: dict) -> str | None:
         "scope": scope,
         "collection": collection,
         "fingerprint": fingerprint,
+        "parameters": indexed.get("parameters") or {},
         "model": inputs.get("model") or "",
         "prompt_hash": prompt_hash,
     }
@@ -84,14 +86,19 @@ class DbProtocolCacheStore:
             if row is None:
                 return None
             if row.expires_at <= now:
-                await db.delete(row)
+                await db.execute(
+                    delete(ProtocolQaCache).where(
+                        ProtocolQaCache.cache_key == cache_key,
+                        ProtocolQaCache.expires_at <= now,
+                    )
+                )
                 await db.commit()
                 return None
             if not (row.answer and row.answer.strip()) or not row.citations:
                 return None
             await db.execute(
                 update(ProtocolQaCache)
-                .where(ProtocolQaCache.cache_key == cache_key)
+                .where(ProtocolQaCache.cache_key == cache_key, ProtocolQaCache.expires_at > now)
                 .values(hit_count=ProtocolQaCache.hit_count + 1)
             )
             await db.commit()
@@ -104,38 +111,50 @@ class DbProtocolCacheStore:
     async def set(self, cache_key: str, entry: dict, *, ttl_seconds: int) -> None:
         now = utcnow()
         expires_at = now + timedelta(seconds=max(60, int(ttl_seconds)))
+        values = {
+            "cache_key": cache_key,
+            "normalized_query": entry["normalized_query"],
+            "collection": entry["collection"],
+            "fingerprint": entry["fingerprint"],
+            "model": entry["model"],
+            "answer": entry["answer"],
+            "citations": entry["citations"],
+            "context_chunk_ids": entry["context_chunk_ids"],
+            "hit_count": 0,
+            "created_at": now,
+            "expires_at": expires_at,
+        }
         async with async_session() as db:
-            row = await db.get(ProtocolQaCache, cache_key)
-            if row is None:
-                db.add(
-                    ProtocolQaCache(
-                        cache_key=cache_key,
-                        normalized_query=entry["normalized_query"],
-                        collection=entry["collection"],
-                        fingerprint=entry["fingerprint"],
-                        model=entry["model"],
-                        answer=entry["answer"],
-                        citations=entry["citations"],
-                        context_chunk_ids=entry["context_chunk_ids"],
-                        hit_count=0,
-                        created_at=now,
-                        expires_at=expires_at,
-                    )
-                )
-                try:
-                    await db.commit()
-                    return
-                except IntegrityError:
-                    await db.rollback()
-                    row = await db.get(ProtocolQaCache, cache_key)
-                    if row is None:
-                        raise
-            row.answer = entry["answer"]
-            row.citations = entry["citations"]
-            row.context_chunk_ids = entry["context_chunk_ids"]
-            row.created_at = now
-            row.expires_at = expires_at
+            dialect = db.bind.dialect.name if db.bind is not None else ""
+            insert_fn = pg_insert if dialect == "postgresql" else sqlite_insert
+            stmt = insert_fn(ProtocolQaCache).values(**values).on_conflict_do_update(
+                index_elements=[ProtocolQaCache.cache_key],
+                set_={k: v for k, v in values.items() if k != "cache_key"},
+            )
+            await db.execute(stmt)
             await db.commit()
+
+    async def prune_expired(self, *, limit: int = 200) -> int:
+        now = utcnow()
+        async with async_session() as db:
+            keys = (
+                await db.scalars(
+                    select(ProtocolQaCache.cache_key)
+                    .where(ProtocolQaCache.expires_at <= now)
+                    .order_by(ProtocolQaCache.expires_at)
+                    .limit(limit)
+                )
+            ).all()
+            if not keys:
+                return 0
+            result = await db.execute(
+                delete(ProtocolQaCache).where(
+                    ProtocolQaCache.cache_key.in_(keys),
+                    ProtocolQaCache.expires_at <= now,
+                )
+            )
+            await db.commit()
+            return int(result.rowcount or 0)
 
 
 _custom_store: ProtocolCacheStore | None = None
@@ -155,6 +174,19 @@ def get_protocol_cache_store() -> ProtocolCacheStore:
     if backend == "db":
         return _db_store
     raise RuntimeError(f"Unsupported protocol QA cache backend: {backend!r}")
+
+
+async def prune_expired_protocol_cache(*, limit: int = 200) -> int:
+    """Best-effort cleanup of expired DB cache rows."""
+    store = get_protocol_cache_store()
+    prune = getattr(store, "prune_expired", None)
+    if prune is None:
+        return 0
+    try:
+        return await prune(limit=limit)
+    except Exception as error:
+        logger.warning("Protocol QA cache prune skipped (%s)", type(error).__name__)
+        return 0
 
 
 async def lookup_protocol_cache(cache_key: str) -> dict | None:

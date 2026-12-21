@@ -11,6 +11,7 @@ from app.models.message import Message, MessageRole
 from app.models.protocol_run import ProtocolCheckpoint, ProtocolEvent, ProtocolRun
 from app.models.protocol_search_log import ProtocolSearchLog
 from app.models.session import Session
+from app.services.protocol_cache import prune_expired_protocol_cache
 from app.services.protocol_scope import format_scope_unavailable
 
 
@@ -300,3 +301,4 @@ async def prune_checkpoints():
             await _delete_checkpoints(db, ids)
             await db.execute(update(ProtocolRun).where(ProtocolRun.request_id.in_(ids)).values(inputs={}, purged_at=now))
         await db.commit()
+    await prune_expired_protocol_cache()

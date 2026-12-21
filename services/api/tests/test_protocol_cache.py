@@ -30,6 +30,14 @@ def test_normalize_and_cache_key_isolation():
     k_r19 = cache.build_cache_key("Only TS 29.512 Rel-19 Create", indexed=indexed_v1, inputs=base_inputs)
     assert k_r17 != k_r19
 
+    # Different retrieval parameters -> different key (auto-invalidation on config tuning)
+    k_param = cache.build_cache_key(
+        "5G 计费架构",
+        indexed={**indexed_v1, "parameters": {"context_top_k": 8}},
+        inputs=base_inputs,
+    )
+    assert k_param != k1
+
     # Missing fingerprint refuses caching (cannot guarantee invalidation on rebuild)
     assert cache.build_cache_key("5G 计费架构", indexed={"collection": "col_a", "index_metadata": {}}, inputs=base_inputs) is None
 
@@ -163,12 +171,138 @@ def test_db_protocol_cache_store_roundtrip_and_expiry(tmp_path, monkeypatch):
         async with test_session() as db:
             row = await db.get(ProtocolQaCache, "db-key-1")
             assert row.hit_count == 2
+
+        # Overwrite/refresh resets hit_count to 0 and updates answer
+        await store.set("db-key-1", {**entry, "answer": "Updated 5G charging architecture in TS 32.240 〔S1〕."}, ttl_seconds=7200)
+        async with test_session() as db:
+            row = await db.get(ProtocolQaCache, "db-key-1")
+            assert row.hit_count == 0
+            assert row.answer.startswith("Updated 5G")
             row.expires_at = utcnow() - timedelta(seconds=5)
             await db.commit()
 
+        # Conditional get evicts expired row
         assert await store.get("db-key-1") is None
         async with test_session() as db:
             assert await db.get(ProtocolQaCache, "db-key-1") is None
+
+        # Batched prune_expired cleans up orphaned expired entries
+        await store.set("db-key-2", entry, ttl_seconds=3600)
+        async with test_session() as db:
+            row2 = await db.get(ProtocolQaCache, "db-key-2")
+            row2.expires_at = utcnow() - timedelta(seconds=10)
+            await db.commit()
+        pruned = await store.prune_expired(limit=50)
+        assert pruned == 1
         await test_engine.dispose()
 
     asyncio.run(run())
+
+
+def test_protocol_run_end_to_end_cache_miss_then_hit(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from app.database import async_session as app_async_session
+    from app.main import app
+    from app.models.message import Message, MessageRole
+    from app.models.protocol_search_log import ProtocolSearchLog
+    from app.routes import chat
+    from app.services import protocol_run
+    from app.services.protocol_retrieval import retrieval_parameters
+
+    monkeypatch.setattr(settings, "protocol_qa_cache_enabled", True)
+    monkeypatch.setattr(chat.limiter, "enabled", False)
+    monkeypatch.setattr(protocol_run, "chroma", SimpleNamespace(client=None))
+    monkeypatch.setattr(
+        protocol_run,
+        "open_protocol_index",
+        lambda _: SimpleNamespace(name="3gpp_protocol_qwen_v1_" + "f" * 24, metadata={"fingerprint": "fp-e2e-cache-test"}),
+    )
+
+    retrieve_calls = 0
+    gen_calls = 0
+
+    async def fake_retrieve(query, **kwargs):
+        nonlocal retrieve_calls
+        retrieve_calls += 1
+        return {
+            "query": query,
+            "index_metadata": {"fingerprint": "fp-e2e-cache-test"},
+            "parameters": retrieval_parameters(),
+            "trace": {"dense": [], "bm25": [], "rrf": [], "rerank": [{"chunk_id": "r17", "rank": 1, "score": 0.95}]},
+            "evidence": [{
+                "chunk_id": "r17",
+                "text": "The SMF shall send POST /sm-policies.",
+                "metadata": {
+                    "document_id": "3GPP_TS_29.512_Rel-17_v17.6.0",
+                    "spec": "3GPP TS 29.512",
+                    "release": "17",
+                    "version": "17.6.0",
+                    "clause": "4.2.2.2",
+                    "pdf_page_start": 20,
+                    "official_url": "https://www.etsi.org/deliver/etsi_ts/129500_129599/129512/17.06.00_60/ts_129512v170600p.pdf",
+                    "authority": "normative",
+                    "content_type": "procedure_step",
+                },
+            }],
+        }
+
+    async def fake_generate(_, **kwargs):
+        nonlocal gen_calls
+        gen_calls += 1
+        yield "The SMF creates an SM policy association using POST /sm-policies [S1]."
+
+    monkeypatch.setattr(protocol_run, "retrieve_protocol_evidence", fake_retrieve)
+    monkeypatch.setattr(chat.openclaw, "chat_stream", fake_generate)
+
+    def send_in_new_session(client, headers, text):
+        sid = client.post("/api/sessions", headers=headers, json={"mode": "work"}).json()["id"]
+        with client.stream(
+            "POST",
+            "/api/chat/stream",
+            headers=headers,
+            json={"session_id": sid, "message": text, "mode": "work", "tool": "search"},
+        ) as resp:
+            assert resp.status_code == 200
+            events = [json.loads(line[6:]) for line in resp.iter_lines() if line.startswith("data: ")]
+        return sid, events
+
+    with TestClient(app) as client:
+        from uuid import uuid4
+        headers = {"Authorization": f"Bearer {client.post('/api/auth/guest').json()['access_token']}"}
+        unique_q = f"Explain Npcf_SMPolicyControl_Create cache e2e {uuid4().hex[:8]}"
+
+        # 1st standalone request: cache miss -> runs retrieval & generation and populates DB cache
+        sid1, events1 = send_in_new_session(client, headers, unique_q)
+        done1 = events1[-1]
+        assert done1["status"] == "complete"
+        assert done1["citations"] and done1["citations"][0]["chunk_id"] == "r17"
+        assert (retrieve_calls, gen_calls) == (1, 1)
+
+        # 2nd standalone request (punctuation/spacing variation): cache hit -> 0 retrieval, 0 LLM calls
+        sid2, events2 = send_in_new_session(client, headers, f"  {unique_q}？ ")
+        done2 = events2[-1]
+        assert done2["status"] == "complete"
+        assert (retrieve_calls, gen_calls) == (1, 1)
+        assert done2["citations"] == done1["citations"]
+        tokens2 = "".join(e.get("token", "") for e in events2 if "token" in e)
+        assert "POST /sm-policies" in tokens2 and "〔S1〕" in tokens2
+
+        async def verify_db():
+            async with app_async_session() as db:
+                log1 = await db.get(ProtocolSearchLog, done1["request_id"])
+                log2 = await db.get(ProtocolSearchLog, done2["request_id"])
+                assert not (log1.retrieval or {}).get("cache_hit")
+                assert (log2.retrieval or {}).get("cache_hit") is True
+                assert (log2.retrieval or {}).get("context_chunk_ids") == ["r17"]
+                msg2 = (
+                    await db.scalars(
+                        select(Message).where(Message.session_id == sid2, Message.role == MessageRole.assistant)
+                    )
+                ).first()
+                assert msg2 is not None and "POST /sm-policies" in msg2.content
+                assert (msg2.tool_calls or {}).get("citations") == done1["citations"]
+
+        client.portal.call(verify_db)

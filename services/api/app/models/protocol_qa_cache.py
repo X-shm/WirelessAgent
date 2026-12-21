@@ -15,7 +15,7 @@ class ProtocolQaCache(Base):
     normalized_query: Mapped[str] = mapped_column(Text)
     collection: Mapped[str] = mapped_column(String(96), index=True)
     fingerprint: Mapped[str] = mapped_column(String(128), default="")
-    model: Mapped[str] = mapped_column(String(128), default="")
+    model: Mapped[str] = mapped_column(Text, default="")
     answer: Mapped[str] = mapped_column(Text)
     citations: Mapped[list] = mapped_column(JSON, default=list)
     context_chunk_ids: Mapped[list] = mapped_column(JSON, default=list)
