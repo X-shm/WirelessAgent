@@ -35,7 +35,7 @@ from app.services.protocol_index import open_protocol_index
 from app.services.protocol_retrieval import CONTEXT_TOP_K, ProtocolRerankError, retrieval_parameters
 from app.services.protocol_scope import ProtocolScopeUnavailable, requested_protocol_scope
 from app.services.protocol_sufficiency import (
-    JUDGE_CANDIDATE_LIMIT, judge_protocol_evidence, needs_sufficiency_review,
+    INSUFFICIENT_MESSAGE, JUDGE_CANDIDATE_LIMIT, judge_protocol_evidence, needs_sufficiency_review,
 )
 from app.services import protocol_run_store as store
 
@@ -240,13 +240,18 @@ async def _prepare_prompt(run, key=None):
 
     evidence = result["evidence"]
     rerank_trace = (result.get("trace") or {}).get("rerank") or []
-    explicit_specs = {s.get("spec") for s in requested_protocol_scope(raw_query) if not s.get("exclude") and s.get("spec")}
+    explicit_scope = requested_protocol_scope(raw_query)
+    explicit_specs = {s.get("spec") for s in explicit_scope if not s.get("exclude") and s.get("spec")}
     sufficiency_note = ""
+    insufficient_message = ""
     is_paired_comparison = len(evidence) > CONTEXT_TOP_K
     if rerank_trace and not is_paired_comparison:
         verdict = needs_sufficiency_review(rerank_trace, evidence, explicit_single_spec=len(explicit_specs) == 1)
         if verdict == "insufficient":
-            return _degraded_prepared("insufficient_evidence", result["parameters"])
+            if not explicit_scope:
+                return _degraded_prepared("insufficient_evidence", result["parameters"])
+            evidence = []
+            insufficient_message = INSUFFICIENT_MESSAGE
         elif verdict == "review":
             candidate_ids = [row["chunk_id"] for row in rerank_trace[:JUDGE_CANDIDATE_LIMIT]]
 
@@ -268,7 +273,10 @@ async def _prepare_prompt(run, key=None):
 
             judged = await make_step("sufficiency", _judge)
             if judged.get("status") == "insufficient":
-                return _degraded_prepared("insufficient_evidence", result["parameters"])
+                if not explicit_scope:
+                    return _degraded_prepared("insufficient_evidence", result["parameters"])
+                evidence = []
+                insufficient_message = INSUFFICIENT_MESSAGE
             elif judged.get("chunk_ids"):
                 try:
                     loaded = await load_protocol_passages(judged["chunk_ids"], collection=indexed["collection"])
@@ -284,7 +292,9 @@ async def _prepare_prompt(run, key=None):
                     sufficiency_note = f"\n\n注意：当前证据仅部分支持问题，请只回答有证据支撑的部分，并明确说明缺口（{clean_gap}）。"
 
     if not evidence:
-        return _degraded_prepared("insufficient_evidence", result["parameters"])
+        if not explicit_scope:
+            return _degraded_prepared("insufficient_evidence", result["parameters"])
+        insufficient_message = insufficient_message or INSUFFICIENT_MESSAGE
 
     renderer = ProtocolCitations(evidence)
     prompt = run.inputs["prompt"] + "\n\n" + files + renderer.prompt + sufficiency_note
@@ -296,6 +306,7 @@ async def _prepare_prompt(run, key=None):
         "prompt": prompt,
         "context_chunk_ids": [row["chunk_id"] for row in evidence],
         "parameters": result["parameters"],
+        **({"insufficient_message": insufficient_message} if insufficient_message else {}),
         **({"cache_key": cache_key, "cache_indexed": indexed} if cache_key else {}),
     }
 
@@ -337,58 +348,77 @@ async def _answer(run, prepared, key):
                 await store.record_generation_dispatch(run, "acknowledged")
                 acknowledged = True
 
-        stream_tools = (
-            _DEEPSEEK_WEB_SEARCH_TOOLS
-            if (is_degraded and settings.protocol_fallback_web_search_enabled and not web_search_disabled)
-            else None
-        )
         try:
             if not prepared["evidence"] and not is_degraded:
                 buffer = prepared.get("insufficient_message") or "未检索到可用于回答的 3GPP 协议证据。"
             else:
                 await store.record_generation_dispatch(run, "dispatch_unknown")
-                stream_kwargs = {"tools": stream_tools} if stream_tools else {}
-                stream = openclaw.chat_stream(
-                    run.inputs["messages"], system_prompt=prepared["prompt"], user_id=run.session_id,
-                    model=run.inputs["model"], api_base_url=run.inputs.get("base_url"), api_key=key,
-                    require_complete=True, on_accepted=acknowledge, max_tokens=4096, **stream_kwargs,
-                )
-                async with aclosing(stream):
-                    async for token in stream:
-                        if not acknowledged:
-                            await acknowledge()
-                        visible = renderer.consume(token)
-                        if notice_pending and visible:
-                            visible = notice_pending + visible
-                            notice_pending = ""
-                        length += len(visible)
-                        if length > _ANSWER_LIMIT:
+                want_tools = is_degraded and settings.protocol_fallback_web_search_enabled and not web_search_disabled
+                tool_modes = [True, False] if want_tools else [False]
+                for idx, use_tools in enumerate(tool_modes):
+                    stream_kwargs = {"tools": _DEEPSEEK_WEB_SEARCH_TOOLS} if use_tools else {}
+                    try:
+                        stream = openclaw.chat_stream(
+                            run.inputs["messages"], system_prompt=prepared["prompt"], user_id=run.session_id,
+                            model=run.inputs["model"], api_base_url=run.inputs.get("base_url"), api_key=key,
+                            require_complete=True, on_accepted=acknowledge, max_tokens=4096, **stream_kwargs,
+                        )
+                        async with aclosing(stream):
+                            async for token in stream:
+                                if not acknowledged:
+                                    await acknowledge()
+                                visible = renderer.consume(token)
+                                if notice_pending and visible.strip():
+                                    visible = notice_pending + visible
+                                    notice_pending = ""
+                                length += len(visible)
+                                if length > _ANSWER_LIMIT:
+                                    raise StageError("interrupted")
+                                buffer += visible
+                                if visible:
+                                    answer_parts.append(visible)
+                                if buffer and (
+                                    (not emitted and buffer.strip())
+                                    or len(buffer) >= 2048
+                                    or perf_counter() - flush_at >= 0.35
+                                ):
+                                    await store.append_event(run, buffer)
+                                    buffer, emitted, flush_at = "", True, perf_counter()
+                        if not (emitted or buffer.strip()):
                             raise StageError("interrupted")
-                        buffer += visible
-                        if visible:
-                            answer_parts.append(visible)
-                        if buffer and (not emitted or len(buffer) >= 2048 or perf_counter() - flush_at >= 0.35):
-                            await store.append_event(run, buffer)
-                            buffer, emitted, flush_at = "", True, perf_counter()
-                if not (emitted or buffer.strip()):
-                    raise StageError("interrupted")
+                        break
+                    except Exception as tool_error:
+                        can_retry_toolless = (
+                            use_tools
+                            and idx + 1 < len(tool_modes)
+                            and not emitted
+                            and not buffer.strip()
+                            and (
+                                isinstance(tool_error, RuntimeError)
+                                or (
+                                    isinstance(tool_error, httpx.HTTPStatusError)
+                                    and tool_error.response.status_code in {400, 422}
+                                    and _failure(tool_error)[0] != "billing"
+                                )
+                            )
+                        )
+                        if can_retry_toolless:
+                            logger.info(
+                                "Protocol fallback web search tool unsupported (%s); retrying without tools",
+                                type(tool_error).__name__,
+                            )
+                            web_search_disabled = True
+                            renderer = ProtocolCitations(prepared["evidence"])
+                            buffer = ""
+                            answer_parts = []
+                            length = 0
+                            notice_pending = prepared.get("fallback_notice") or ""
+                            continue
+                        raise
             suffix, citations = renderer.finish()
         except LeaseLost:
             raise
         except Exception as error:
-            if (
-                stream_tools
-                and not emitted
-                and not buffer
-                and isinstance(error, httpx.HTTPStatusError)
-                and 400 <= error.response.status_code < 500
-            ):
-                logger.info(
-                    "Protocol fallback web search tool rejected (%s); retrying without tools",
-                    error.response.status_code,
-                )
-                web_search_disabled = True
-                continue
             if buffer:
                 await store.append_event(run, buffer)
             if emitted or buffer:

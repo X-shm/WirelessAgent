@@ -144,5 +144,118 @@ def test_insufficient_evidence_degrades_and_retries_without_tools_on_4xx(monkeyp
                 log = await db.get(ProtocolSearchLog, done["request_id"])
                 assert log.retrieval["degraded_fallback"] is True
                 assert log.retrieval["fallback_reason"] == "insufficient_evidence"
+                # Tool-less fallback happens inside the same generation attempt (attempts == 1)
+                assert log.retrieval["attempts"]["generation"] == 1
 
         client.portal.call(check_log)
+
+
+def test_explicit_only_unindexed_spec_stays_strictly_rejected(monkeypatch):
+    monkeypatch.setattr(settings, "protocol_fallback_web_search_enabled", True)
+    monkeypatch.setattr(chat.limiter, "enabled", False)
+    monkeypatch.setattr(protocol_run, "chroma", SimpleNamespace(client=None))
+    monkeypatch.setattr(
+        protocol_run,
+        "open_protocol_index",
+        lambda _: SimpleNamespace(name="3gpp_protocol_qwen_v1_" + "c" * 24, metadata={"fingerprint": "fp-fallback-3"}),
+    )
+
+    async def fake_retrieve(query, *, collection, step, **kwargs):
+        async def resolve():
+            return {
+                "requested": [{"spec": "3GPP TS 38.331", "release": None, "version": None}],
+                "document_ids": [],
+                "missing": [{"spec": "3GPP TS 38.331", "release": None, "version": None}],
+                "available_versions": {"3GPP TS 38.331": []},
+            }
+        await step("scope", resolve)
+        raise ProtocolScopeUnavailable()
+
+    gen_calls = 0
+
+    async def fake_generate(_, **kwargs):
+        nonlocal gen_calls
+        gen_calls += 1
+        yield "Should never be called."
+
+    monkeypatch.setattr(protocol_run, "retrieve_protocol_evidence", fake_retrieve)
+    monkeypatch.setattr(chat.openclaw, "chat_stream", fake_generate)
+
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {client.post('/api/auth/guest').json()['access_token']}"}
+        _, events = _send(client, headers, "Use only TS 38.331 to explain RRC.")
+        done = events[-1]
+        assert (done["status"], done["error_kind"]) == ("search_failed", "scope_unavailable")
+        assert gen_calls == 0
+
+
+def test_tool_calls_finish_reason_falls_back_and_preserves_cache_empty(monkeypatch):
+    from sqlalchemy import select
+    from app.models.protocol_qa_cache import ProtocolQaCache
+    from app.services import openclaw_client
+
+    monkeypatch.setattr(settings, "protocol_fallback_web_search_enabled", True)
+    monkeypatch.setattr(chat.limiter, "enabled", False)
+    monkeypatch.setattr(protocol_run, "chroma", SimpleNamespace(client=None))
+    monkeypatch.setattr(
+        protocol_run,
+        "open_protocol_index",
+        lambda _: SimpleNamespace(name="3gpp_protocol_qwen_v1_" + "b" * 24, metadata={"fingerprint": "fp-fallback-4"}),
+    )
+
+    async def fake_retrieve(query, **kwargs):
+        return {
+            "query": query,
+            "index_metadata": {"fingerprint": "fp-fallback-4"},
+            "parameters": retrieval_parameters(),
+            "trace": {"dense": [], "bm25": [], "rrf": [], "rerank": []},
+            "evidence": [],
+        }
+
+    seen_payloads = []
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body.get("tools"))
+        if body.get("tools"):
+            sse = (
+                'data: {"choices":[{"delta":null,"finish_reason":"tool_calls"}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+        sse = (
+            'data: {"choices":[{"delta":{"content":"Fallback answer after tool_calls."},"finish_reason":null}]}\n\n'
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    real_client_cls = openclaw_client.httpx.AsyncClient
+    monkeypatch.setattr(protocol_run, "retrieve_protocol_evidence", fake_retrieve)
+    monkeypatch.setattr(
+        openclaw_client.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client_cls(transport=httpx.MockTransport(transport_handler), **kwargs),
+    )
+
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {client.post('/api/auth/guest').json()['access_token']}"}
+        q = f"NR SSB beam sweeping ({uuid4().hex[:6]})"
+        _, events = _send(client, headers, q)
+        done = events[-1]
+        assert done["status"] == "complete"
+        assert done["citations"] == []
+        assert seen_payloads == [[{"type": "deepseek_web_search", "name": "deepseek_web_search"}], None]
+        text = "".join(e.get("token", "") for e in events if "token" in e)
+        assert "Fallback answer after tool_calls." in text
+
+        async def check_no_cache():
+            async with async_session() as db:
+                rows = (
+                    await db.scalars(
+                        select(ProtocolQaCache).where(ProtocolQaCache.fingerprint == "fp-fallback-4")
+                    )
+                ).all()
+                assert rows == []
+
+        client.portal.call(check_no_cache)
