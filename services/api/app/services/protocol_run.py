@@ -14,6 +14,7 @@ import httpx
 from anyio import CancelScope, create_task_group, fail_after, move_on_after, sleep
 from anyio.to_thread import run_sync
 
+from app.config import settings
 from app.services.chroma_service import chroma
 from app.services.openclaw_client import openclaw
 from app.services.protocol_attachment import extract_protocol_attachment
@@ -34,7 +35,7 @@ from app.services.protocol_index import open_protocol_index
 from app.services.protocol_retrieval import CONTEXT_TOP_K, ProtocolRerankError, retrieval_parameters
 from app.services.protocol_scope import ProtocolScopeUnavailable, requested_protocol_scope
 from app.services.protocol_sufficiency import (
-    INSUFFICIENT_MESSAGE, JUDGE_CANDIDATE_LIMIT, judge_protocol_evidence, needs_sufficiency_review,
+    JUDGE_CANDIDATE_LIMIT, judge_protocol_evidence, needs_sufficiency_review,
 )
 from app.services import protocol_run_store as store
 
@@ -46,6 +47,26 @@ _WAIT_LIMIT = 10
 _REQUEST_TIMEOUT = 180
 _CONTEXT_BYTES = 120000
 _ANSWER_LIMIT = 65536
+_DEEPSEEK_WEB_SEARCH_TOOLS = [{"type": "deepseek_web_search", "name": "deepseek_web_search"}]
+_FALLBACK_SYSTEM_SUFFIX = (
+    "\n\n【降级说明】本次未在本地 3GPP 协议库中命中足够直接的原文证据。"
+    "请结合联网搜索能力（如可用）与无线通信专业知识为用户作答。"
+    "严禁伪造 [S1] 这类内部协议引用标记，也不要编造未经核实的精确子条款号或页码；"
+    "如有不确定之处请如实说明。"
+)
+
+
+def _build_fallback_notice(reason: str, missing_specs: list[str] | None = None) -> str:
+    if reason == "unindexed_spec" and missing_specs:
+        specs = "、".join(missing_specs)
+        return (
+            f"> **说明**：当前 3GPP 协议库尚未收录 {specs}。"
+            "以下回答通过联网搜索/模型通用知识生成，不含本库 3GPP 原文条款引用，关键细节请以官方规范原文为准。\n\n"
+        )
+    return (
+        "> **说明**：当前 3GPP 协议库中未检索到足够直接的原文证据支撑该问题。"
+        "以下回答通过联网搜索/模型通用知识生成，不含本库 3GPP 原文条款引用，关键细节请以官方规范原文为准。\n\n"
+    )
 
 
 class StageError(Exception):
@@ -185,19 +206,47 @@ async def _prepare_prompt(run, key=None):
         extra["scope_query"] = raw_query
     if routed_intent is not None:
         extra["intent"] = routed_intent
-    result = await retrieve_protocol_evidence(search_query, collection=indexed["collection"], step=make_step, **extra)
+    def _degraded_prepared(reason: str, parameters: dict, missing_specs: list[str] | None = None) -> dict:
+        fallback_prompt = run.inputs["prompt"] + "\n\n" + files + _FALLBACK_SYSTEM_SUFFIX
+        input_bytes = len(fallback_prompt.encode()) + sum(
+            len(message["content"].encode()) for message in run.inputs["messages"]
+        )
+        if input_bytes > _CONTEXT_BYTES:
+            raise StageError("context_limit")
+        return {
+            "evidence": [],
+            "prompt": fallback_prompt,
+            "context_chunk_ids": [],
+            "parameters": parameters,
+            "degraded_fallback": True,
+            "fallback_reason": reason,
+            "fallback_notice": _build_fallback_notice(reason, missing_specs),
+            **({"missing_specs": missing_specs} if missing_specs else {}),
+        }
+
+    try:
+        result = await retrieve_protocol_evidence(search_query, collection=indexed["collection"], step=make_step, **extra)
+    except ProtocolScopeUnavailable:
+        if requested_protocol_scope(raw_query):
+            raise
+        found_scope, saved_scope = await store.read_checkpoint(run.request_id, "scope")
+        if not found_scope or not isinstance(saved_scope, dict):
+            raise
+        avail = saved_scope.get("available_versions") or {}
+        missing_specs = [m["spec"] for m in (saved_scope.get("missing") or []) if m.get("spec")]
+        if not missing_specs or any(avail.get(spec) for spec in missing_specs):
+            raise
+        return _degraded_prepared("unindexed_spec", indexed["parameters"], missing_specs)
 
     evidence = result["evidence"]
     rerank_trace = (result.get("trace") or {}).get("rerank") or []
     explicit_specs = {s.get("spec") for s in requested_protocol_scope(raw_query) if not s.get("exclude") and s.get("spec")}
     sufficiency_note = ""
-    insufficient_message = ""
     is_paired_comparison = len(evidence) > CONTEXT_TOP_K
     if rerank_trace and not is_paired_comparison:
         verdict = needs_sufficiency_review(rerank_trace, evidence, explicit_single_spec=len(explicit_specs) == 1)
         if verdict == "insufficient":
-            evidence = []
-            insufficient_message = INSUFFICIENT_MESSAGE
+            return _degraded_prepared("insufficient_evidence", result["parameters"])
         elif verdict == "review":
             candidate_ids = [row["chunk_id"] for row in rerank_trace[:JUDGE_CANDIDATE_LIMIT]]
 
@@ -219,8 +268,7 @@ async def _prepare_prompt(run, key=None):
 
             judged = await make_step("sufficiency", _judge)
             if judged.get("status") == "insufficient":
-                evidence = []
-                insufficient_message = INSUFFICIENT_MESSAGE
+                return _degraded_prepared("insufficient_evidence", result["parameters"])
             elif judged.get("chunk_ids"):
                 try:
                     loaded = await load_protocol_passages(judged["chunk_ids"], collection=indexed["collection"])
@@ -235,6 +283,9 @@ async def _prepare_prompt(run, key=None):
                     clean_gap = " ".join(str(judged["gap_note"]).split())[:240]
                     sufficiency_note = f"\n\n注意：当前证据仅部分支持问题，请只回答有证据支撑的部分，并明确说明缺口（{clean_gap}）。"
 
+    if not evidence:
+        return _degraded_prepared("insufficient_evidence", result["parameters"])
+
     renderer = ProtocolCitations(evidence)
     prompt = run.inputs["prompt"] + "\n\n" + files + renderer.prompt + sufficiency_note
     input_bytes = len(prompt.encode()) + sum(len(message["content"].encode()) for message in run.inputs["messages"])
@@ -245,7 +296,6 @@ async def _prepare_prompt(run, key=None):
         "prompt": prompt,
         "context_chunk_ids": [row["chunk_id"] for row in evidence],
         "parameters": result["parameters"],
-        **({"insufficient_message": insufficient_message} if insufficient_message else {}),
         **({"cache_key": cache_key, "cache_indexed": indexed} if cache_key else {}),
     }
 
@@ -267,12 +317,15 @@ async def _answer(run, prepared, key):
         await store.save_checkpoint(run, "generation", cached_citations, round((perf_counter() - start) * 1000))
         return cached_citations
 
+    is_degraded = bool(prepared.get("degraded_fallback"))
+    web_search_disabled = False
     while True:
-        await store.start_stage(run, "generation", remote=bool(prepared["evidence"]))
+        await store.start_stage(run, "generation", remote=bool(prepared["evidence"]) or is_degraded)
         await store.append_event(run, None)
         start = flush_at = perf_counter()
         renderer = ProtocolCitations(prepared["evidence"])
         buffer = ""
+        notice_pending = prepared.get("fallback_notice") or "" if is_degraded else ""
         answer_parts = []
         emitted = False
         acknowledged = False
@@ -284,21 +337,30 @@ async def _answer(run, prepared, key):
                 await store.record_generation_dispatch(run, "acknowledged")
                 acknowledged = True
 
+        stream_tools = (
+            _DEEPSEEK_WEB_SEARCH_TOOLS
+            if (is_degraded and settings.protocol_fallback_web_search_enabled and not web_search_disabled)
+            else None
+        )
         try:
-            if not prepared["evidence"]:
+            if not prepared["evidence"] and not is_degraded:
                 buffer = prepared.get("insufficient_message") or "未检索到可用于回答的 3GPP 协议证据。"
             else:
                 await store.record_generation_dispatch(run, "dispatch_unknown")
+                stream_kwargs = {"tools": stream_tools} if stream_tools else {}
                 stream = openclaw.chat_stream(
                     run.inputs["messages"], system_prompt=prepared["prompt"], user_id=run.session_id,
                     model=run.inputs["model"], api_base_url=run.inputs.get("base_url"), api_key=key,
-                    require_complete=True, on_accepted=acknowledge, max_tokens=4096,
+                    require_complete=True, on_accepted=acknowledge, max_tokens=4096, **stream_kwargs,
                 )
                 async with aclosing(stream):
                     async for token in stream:
                         if not acknowledged:
                             await acknowledge()
                         visible = renderer.consume(token)
+                        if notice_pending and visible:
+                            visible = notice_pending + visible
+                            notice_pending = ""
                         length += len(visible)
                         if length > _ANSWER_LIMIT:
                             raise StageError("interrupted")
@@ -314,6 +376,19 @@ async def _answer(run, prepared, key):
         except LeaseLost:
             raise
         except Exception as error:
+            if (
+                stream_tools
+                and not emitted
+                and not buffer
+                and isinstance(error, httpx.HTTPStatusError)
+                and 400 <= error.response.status_code < 500
+            ):
+                logger.info(
+                    "Protocol fallback web search tool rejected (%s); retrying without tools",
+                    error.response.status_code,
+                )
+                web_search_disabled = True
+                continue
             if buffer:
                 await store.append_event(run, buffer)
             if emitted or buffer:
