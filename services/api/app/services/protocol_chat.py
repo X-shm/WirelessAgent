@@ -14,6 +14,7 @@ from app.config import settings
 from app.services.chroma_service import chroma
 from app.services.openclaw_client import openclaw
 from app.services.protocol_aux import AUX_LLM_TIMEOUT, resolve_aux_llm
+from app.services.protocol_decompose import decompose_protocol_query, should_decompose_query
 from app.services.protocol_index import official_protocol_url, open_protocol_index, published_collection_name
 from app.services.protocol_retrieval import ProtocolRetriever, _run_once
 from app.services.protocol_router import classify_protocol_intent, parse_intent_response, should_route_intent
@@ -141,7 +142,7 @@ async def rewrite_and_route_chinese_query(query: str, *, model=None, api_base_ur
 
 
 async def retrieve_protocol_evidence(
-    query: str, *, collection=None, scope_query=None, intent=None, step=_run_once,
+    query: str, *, collection=None, scope_query=None, intent=None, sub_queries=None, step=_run_once,
 ) -> dict:
     key = settings.dashscope_api_key.get_secret_value().strip()
     if not key:
@@ -150,8 +151,13 @@ async def retrieve_protocol_evidence(
     routed_intent = intent
     if routed_intent is None:
         routed_intent = await step("intent_router", partial(classify_protocol_intent, query))
+    decomposed = sub_queries
+    if decomposed is None and should_decompose_query(scope_query or query):
+        decomposed = await step("decompose", partial(decompose_protocol_query, scope_query or query))
     async with httpx.AsyncClient() as http:
-        return await retriever.search(query, http, key, scope_query=scope_query, intent=routed_intent, step=step)
+        return await retriever.search(
+            query, http, key, scope_query=scope_query, intent=routed_intent, sub_queries=decomposed, step=step,
+        )
 
 
 async def load_protocol_passages(ids: list[str], *, collection=None) -> list[dict]:

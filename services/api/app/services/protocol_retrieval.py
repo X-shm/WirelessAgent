@@ -7,9 +7,10 @@ import math
 import re
 
 import httpx
+import numpy as np
 from anyio.to_thread import run_sync
 
-from .protocol_index import MODEL, dense_protocol_search, embed_protocol_query
+from .protocol_index import DIMENSION, MODEL, dense_protocol_search, embed_protocol_queries, embed_protocol_query
 from .protocol_router import apply_intent_preference
 from .protocol_scope import ProtocolScopeUnavailable, mentioned_protocol_specs, requested_protocol_scope
 
@@ -91,6 +92,15 @@ def retrieval_parameters(document_id=None):
 
 def _rank(scored_chunks, limit=None):
     return sorted(scored_chunks, key=lambda item: (-item[1], item[0]))[:limit]
+
+
+def _merge_rankings(rankings, limit, *, main_weight=1.0, sub_weight=0.7):
+    fused = {}
+    for idx, ranking in enumerate(rankings):
+        weight = main_weight if idx == 0 else sub_weight
+        for rank, (chunk_id, _) in enumerate(ranking, 1):
+            fused[chunk_id] = fused.get(chunk_id, 0.0) + weight / (RRF_K + rank)
+    return _rank(fused.items(), limit)
 
 
 def _trace(ranking):
@@ -332,6 +342,10 @@ class ProtocolRetriever:
         hits = dense_protocol_search(self.collection, vector, top_k=DENSE_TOP_K, document_ids=document_ids, include_content=False)
         return _rank((hit["chunk_id"], 1.0 - hit["distance"]) for hit in hits)
 
+    def _dense_multi(self, vectors, document_ids):
+        rankings = [self._dense(vector, document_ids) for vector in vectors]
+        return _merge_rankings(rankings, DENSE_TOP_K)
+
     def _allowed_positions(self, document_ids):
         positions = set()
         for doc_id in document_ids:
@@ -342,6 +356,10 @@ class ProtocolRetriever:
         tokens = TOKEN.findall(_lexical_query(query).lower())
         allowed = self._allowed_positions(document_ids) if document_ids else None
         return self.bm25.score_top(tokens, self.chunk_ids, BM25_TOP_K, allowed_positions=allowed)
+
+    def _lexical_multi(self, queries, document_ids):
+        rankings = [self._lexical(q, document_ids) for q in queries]
+        return _merge_rankings(rankings, BM25_TOP_K)
 
     def _is_broad_overview_query(self, query, requested, preferred_specs):
         return (
@@ -530,7 +548,8 @@ class ProtocolRetriever:
         return selected
 
     async def search(self, query: str, http: httpx.AsyncClient, api_key: str, *, document_id: str | None = None,
-                     scope_query: str | None = None, intent: dict | None = None, step=_run_once) -> dict:
+                     scope_query: str | None = None, intent: dict | None = None,
+                     sub_queries: list[str] | None = None, step=_run_once) -> dict:
         scope_source = scope_query or query
         requested = requested_protocol_scope(scope_source)
         has_positive_scope = any(not selector.get("exclude") for selector in requested)
@@ -558,9 +577,20 @@ class ProtocolRetriever:
                     }
                 await step("scope", _missing_spec_scope)
                 raise ProtocolScopeUnavailable()
-        vector = await step("embedding", partial(embed_protocol_query, query, http, api_key), remote=True)
-        dense = await step("dense", partial(run_sync, self._dense, vector, document_ids))
-        bm25 = await step("bm25", partial(run_sync, self._lexical, query, document_ids))
+        extra_queries = [
+            q.strip() for q in (sub_queries or [])
+            if isinstance(q, str) and q.strip() and q.strip().lower() != query.strip().lower()
+        ][:3]
+        if extra_queries:
+            all_queries = [query, *extra_queries]
+            raw_vectors = await step("embedding", partial(embed_protocol_queries, all_queries, http, api_key), remote=True)
+            vectors = np.asarray(raw_vectors, dtype=np.float32).reshape(-1, DIMENSION)
+            dense = await step("dense", partial(run_sync, self._dense_multi, vectors, document_ids))
+            bm25 = await step("bm25", partial(run_sync, self._lexical_multi, all_queries, document_ids))
+        else:
+            vector = await step("embedding", partial(embed_protocol_query, query, http, api_key), remote=True)
+            dense = await step("dense", partial(run_sync, self._dense, vector, document_ids))
+            bm25 = await step("bm25", partial(run_sync, self._lexical, query, document_ids))
 
         async def fuse_candidates():
             fused_rows = await self._fuse(dense, bm25)
@@ -602,6 +632,8 @@ class ProtocolRetriever:
             result["preferred_specs"] = preferred_specs
         if intent and intent.get("intent") not in (None, "general"):
             result["intent"] = intent["intent"]
+        if extra_queries:
+            result["sub_queries"] = extra_queries
         return result
 
     async def _rerank(self, query, ids, documents, http: httpx.AsyncClient, api_key):

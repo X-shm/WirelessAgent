@@ -290,6 +290,34 @@ async def embed_protocol_query(query: str, http: httpx.AsyncClient, api_key: str
     return vectors[0]
 
 
+async def embed_protocol_queries(queries: list[str], http: httpx.AsyncClient, api_key: str):
+    cleaned = [q.strip() for q in queries if isinstance(q, str) and q.strip()]
+    if not cleaned:
+        raise ValueError("At least one nonempty query is required")
+    if len(cleaned) == 1:
+        return np.asarray([await embed_protocol_query(cleaned[0], http, api_key)], dtype=np.float32)
+    if not api_key.strip():
+        raise ValueError("A DashScope API key is required")
+    response = await http.post(
+        EMBEDDINGS_URL,
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": MODEL, "input": cleaned, "dimensions": DIMENSION, "encoding_format": "float"},
+        timeout=15,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    data = payload["data"]
+    if payload.get("model") != MODEL or len(data) != len(cleaned):
+        raise ValueError("Qwen returned an unexpected batch embedding response")
+    ordered = sorted(data, key=lambda row: row["index"])
+    if [row["index"] for row in ordered] != list(range(len(cleaned))):
+        raise ValueError("Qwen batch embedding indices are invalid")
+    vectors = np.asarray([row["embedding"] for row in ordered], dtype=np.float32)
+    if not _valid_vectors(vectors, len(cleaned)):
+        raise ValueError("Qwen query embeddings must be finite, nonzero 1024-dimensional vectors")
+    return vectors
+
+
 def dense_protocol_search(collection, vector, *, top_k=50, document_ids=(), include_content=True):
     if top_k < 1:
         raise ValueError("A positive top_k is required")
