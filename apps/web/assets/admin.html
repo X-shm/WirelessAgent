@@ -5,17 +5,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>管理员监控后台 · WirelessAgent</title>
-<link rel="stylesheet" href="admin.css?v=1">
+<link rel="stylesheet" href="admin.css?v=6">
 </head>
 <body>
 <div id="login" hidden>
   <form id="auth">
     <div class="brand"><span>W</span>WirelessAgent</div>
-    <h1>管理员登录</h1>
-    <p>使用已获监控权限的 WirelessAgent 账号。</p>
-    <label>邮箱<input name="email" type="email" autocomplete="username" required></label>
+    <h1>登录监控后台</h1>
+    <p>输入管理员分配的 14 位数字账号。首次登录时，初始密码与账号相同。</p>
+    <label>监控账号<input name="email" type="text" inputmode="numeric" placeholder="14 位数字账号" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
     <label>密码<input name="password" type="password" autocomplete="current-password" maxlength="72" required></label>
+    <div id="activation" hidden>
+      <label>设置新密码<input name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="72" disabled placeholder="至少 12 个字符，不能与账号相同"></label>
+      <label>确认新密码<input name="confirm" type="password" autocomplete="new-password" minlength="12" maxlength="72" disabled></label>
+    </div>
     <button class="primary" type="submit">登录监控后台</button>
+    <button id="switchLogin" type="button" class="flat">使用官网授权邮箱</button>
     <button id="workspace" type="button" hidden>使用当前工作台账号</button>
     <div id="message" role="alert"></div>
   </form>
@@ -27,8 +32,9 @@
     <nav id="nav" aria-label="后台导航"></nav>
     <div class="side-bottom">
       <div id="demo" hidden><strong>本地演示</strong><p>当前为模拟数据</p><button id="simulate">模拟接口异常</button></div>
+      <button id="manageViewers" hidden>成员账号</button>
       <button data-do="help" id="help"></button>
-      <div class="profile"><div id="avatar"></div><div><b id="name"></b><small>管理员</small></div><button id="exit" aria-label="退出后台" title="退出后台"></button></div>
+      <div class="profile"><div id="avatar"></div><div><b id="name"></b><small id="role"></small></div><button id="exit" aria-label="退出后台" title="退出后台"></button></div>
     </div>
   </aside>
   <main>
@@ -47,16 +53,29 @@
     <footer><span id="stamp"></span><span id="footnote">北京时间 · 数据按自然日统计</span></footer>
   </main>
 </div>
+<dialog id="viewers" aria-labelledby="viewerTitle">
+  <div class="row"><h2 id="viewerTitle">成员账号</h2><button id="closeViewers">关闭</button></div>
+  <p>每位成员使用独立的数字账号，只能查看网站汇总与告警。初始密码同账号，24 小时内首次登录并设置新密码。请通过私密渠道交付。</p>
+  <button id="issue" class="primary">＋ 创建数字账号</button>
+  <p id="viewerMessage" role="status"></p>
+  <div id="viewerRows"></div>
+</dialog>
 <dialog id="guide">
   <div class="row"><h2>统计口径</h2><button data-do="close">关闭</button></div>
+  <h3>多久更新？</h3>
+  <p>实时模式在事件写入后推送变化，密集事件合并，断线后自动切回查询。离线备份只展示已保存的记录。</p>
   <h3>谁算在线？</h3>
   <p>工作台前台标签页每 30 秒发送一次心跳。最近 90 秒内有心跳的登录账号按账号去重，游客按浏览器去重。退出或关闭页面后可能短暂保留。打开监控后台本身不发送工作台心跳。</p>
   <h3>访问与登录</h3>
   <p>主页每次打开或刷新记一次访问。独立访客按浏览器去重，清缓存、跨设备和请求拦截都会影响估算。登录账号按成功登录工作台的正式账号去重，注册、游客与后台登录另计。不同日期的人数不能直接相加。</p>
-  <h3>功能与系统</h3>
+  <h3>历史统计</h3>
+  <p>正式账号和游客账号按数据库中保留的账号统计。发送过消息的账号按当前会话归属去重。一个人可能对应多个游客账号，不可据此推算访客人数。访问与登录只统计有采集记录的日期。横线表示缺少数据。</p>
+  <h3>模型配置</h3>
+  <p>配置快照附带核对时间。最近响应仅统计当前进程在默认接口和默认模型下完成的请求，不含用户自定义服务。响应可能只返回网关别名。</p>
+  <h3>功能与网站服务</h3>
   <p>对话和工作按服务端已接收并存储的用户消息计次，无论模型是否最终回答。上传包括成功提交的附件和资料库文件。功能统计从启用采集起计算。</p>
-  <p>接口数据按当前 API 进程最近 5 分钟统计，响应耗时计算至响应头返回，错误统计 HTTP 5xx。系统资源、采样历史和告警按当前服务进程展示。多进程部署时，轮询可能切换进程。重启会清除进程内样本和告警记录。</p>
+  <p>网站接口按当前服务进程最近 5 分钟统计，响应耗时计算至响应头返回，错误统计 HTTP 5xx。多进程部署时，轮询可能切换进程。服务重启会清除接口采样和告警记录。</p>
 </dialog>
-<script src="admin.js?v=1"></script>
+<script src="admin.js?v=6"></script>
 </body>
 </html>

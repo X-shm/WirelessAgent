@@ -24,10 +24,18 @@ async def auth_middleware(request: Request, call_next):
     token = auth_header.split(" ", 1)[1]
     try:
         payload = jwt.decode(token, settings.secret_key, algorithms=[settings.jwt_algorithm])
-        if payload.get("scope") == "monitor" and request.url.path not in {
-            "/api/analytics/monitor", "/api/analytics/summary"
-        }:
-            return JSONResponse(status_code=403, content={"detail": "Monitoring token only"})
+        scope = payload.get("scope")
+        if scope in {"monitor", "monitor_admin", "monitor_viewer", "monitor_manager"}:
+            read = request.method == "GET" and request.url.path in {
+                "/api/analytics/monitor", "/api/analytics/summary", "/api/analytics/history",
+                "/api/analytics/monitor/live"
+            }
+            manage = scope in {"monitor_admin", "monitor_manager"} and request.url.path == "/api/analytics/viewers"
+            if not (read or manage):
+                return JSONResponse(status_code=403, content={"detail": "Monitoring token only"})
+        request.state.monitor_scope = scope
+        request.state.expires_at = payload.get("exp")
+        request.state.monitor_revision = payload.get("revision")
         request.state.user_id = payload.get("sub")
         request.state.user_email = payload.get("email")
     except JWTError:

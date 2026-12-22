@@ -3,6 +3,7 @@ import asyncio
 import json
 import httpx
 from app.config import settings
+from app.services.model_status import observe_default
 
 
 class OpenClawClient:
@@ -45,7 +46,10 @@ class OpenClawClient:
         async with httpx.AsyncClient(timeout=60.0) as client:
             resp = await client.post(f"{base_url}/chat/completions", headers=request_headers, json=payload)
             resp.raise_for_status()
-            return resp.json()
+            result = resp.json()
+            if isinstance(result, dict) and result.get("choices") and not result.get("error"):
+                observe_default(base_url, payload["model"], request_key, result.get("model"), tools)
+            return result
 
     async def chat_stream(self, messages: list[dict], system_prompt: str | None = None, user_id: str | None = None, model: str | None = None, api_base_url: str | None = None, api_key: str | None = None, tools: list[dict] | None = None, tool_choice: str | dict | None = None, *, require_complete: bool = False, on_accepted=None, **kwargs):
         """Stream chat completion via an optional OpenAI-compatible override. Yields each token delta string."""
@@ -68,6 +72,8 @@ class OpenClawClient:
         for attempt in range(max_attempts):
             yielded = False
             completed = False
+            response_model = None
+            failed = False
             try:
                 async with httpx.AsyncClient(timeout=120.0) as client:
                     async with client.stream("POST", f"{base_url}/chat/completions", headers=request_headers, json=payload) as resp:
@@ -82,12 +88,15 @@ class OpenClawClient:
                                     break
                                 try:
                                     chunk = json.loads(data)
+                                    if isinstance(chunk.get("model"), str):
+                                        response_model = chunk["model"]
+                                    failed |= bool(chunk.get("error"))
                                     choice = (chunk.get("choices") or [{}])[0]
+                                    completed |= choice.get("finish_reason") == "stop"
                                     if require_complete:
                                         finish_reason = choice.get("finish_reason")
                                         if chunk.get("error") or finish_reason not in (None, "stop"):
                                             raise RuntimeError("Protocol answer generation was interrupted")
-                                        completed |= finish_reason == "stop"
                                     delta = choice.get("delta") or {}
                                     content = delta.get("content", "")
                                     if content:
@@ -97,6 +106,8 @@ class OpenClawClient:
                                     continue
                 if require_complete and not completed:
                     raise RuntimeError("Protocol answer stream ended without a completion marker")
+                if completed and yielded and not failed:
+                    observe_default(base_url, payload["model"], request_key, response_model, tools)
                 return
             except Exception:
                 if yielded or attempt >= max_attempts - 1:

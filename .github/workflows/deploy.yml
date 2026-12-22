@@ -17,6 +17,8 @@ jobs:
 
       - name: 打包发布物
         run: |
+          echo "$GITHUB_SHA" > services/api/app/REVISION
+          sed -i "s/__WA_REVISION__/$GITHUB_SHA/g" apps/web/assets/admin.js
           tar -czf release.tgz \
             apps/web/assets \
             apps/web/index.html \

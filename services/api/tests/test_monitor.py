@@ -51,11 +51,21 @@ def test_independent_login_and_revocation(site, monkeypatch):
     assert snapshot.status_code == 200
     assert "no-store" in snapshot.headers["cache-control"]
     assert "rules" in snapshot.json()["system"]
+    assert all(set(point) == {"time", "requests", "errors", "latency_ms", "db_ms", "error_pct"}
+               for point in snapshot.json()["system"]["samples"])
+    assert {rule["code"] for rule in snapshot.json()["system"]["rules"]} == {
+        "db", "db_slow", "api_errors", "api_slow"
+    }
+    assert site.get("/api/analytics/history").status_code == 401
+    history = site.get("/api/analytics/history", headers=header)
+    assert history.status_code == 200 and "no-store" in history.headers["cache-control"]
+    assert admin["email"] not in history.text and normal["user_id"] not in history.text
     assert "password" not in snapshot.text and normal["user_id"] not in snapshot.text
     assert site.get("/api/sessions/", headers=header).status_code == 403
     assert site.get("/api/analytics/export", headers=header).status_code == 403
     monkeypatch.setattr(settings, "analytics_admin_ids", "")
     assert site.get(url, headers=header).status_code == 403
+    assert site.get("/api/analytics/history", headers=header).status_code == 403
 
 
 def test_presence_dedup_guest_claim_and_timeout(site, monkeypatch):
@@ -87,6 +97,71 @@ def test_presence_dedup_guest_claim_and_timeout(site, monkeypatch):
             await db.commit()
     site.portal.call(expire)
     assert get() == base
+
+
+def test_viewer_can_only_read_monitor_and_can_be_revoked(site, monkeypatch):
+    prefix = "/api/analytics"
+    entry, viewers = prefix + "/login", prefix + "/viewers"
+    credentials_admin = credentials()
+    main_account = site.post("/api/auth/register", json=credentials_admin).json()
+    assert site.get(viewers, headers=auth(main_account)).status_code == 403
+    monkeypatch.setattr(settings, "analytics_admin_ids", main_account["user_id"])
+    manager = auth(site.post(entry, json=credentials_admin).json())
+    issued = site.post(viewers, headers=manager)
+    assert issued.status_code == 201
+    name = issued.json()["username"]
+    assert len(name) == 14 and name.isdecimal() and issued.json()["pending"]
+    second = site.post(viewers, headers=manager).json()["username"]
+    assert second != name
+    login = {"email": name, "password": name}
+    assert site.post(entry, json=login).json() == {"change_required": True}
+    assert site.post(entry, json=dict(login, new_password=name)).status_code == 422
+    password = uuid4().hex
+    activated = site.post(entry, json=dict(login, new_password=password))
+    assert activated.status_code == 200
+    viewer = auth(activated.json())
+    assert site.post(entry, json=login).status_code == 403
+    assert site.post(entry, json=dict(login, password=password)).status_code == 200
+    assert site.get(prefix + "/monitor", headers=viewer).json()["role"] == "viewer"
+    for path in ("/summary", "/history"):
+        assert site.get(prefix + path, headers=viewer).status_code == 200
+    for path in (viewers, prefix + "/export", "/api/sessions/", "/api/auth/me", "/api/projects/"):
+        assert site.get(path, headers=viewer).status_code == 403
+    assert site.post(viewers, headers=viewer).status_code == 403
+    assert site.patch(viewers, headers=viewer, json={"username": name, "action": "enable"}).status_code == 403
+    def change(action):
+        return site.patch(viewers, headers=manager, json={"username":name, "action":action}).json()
+    assert not change("disable")["enabled"]
+    assert site.post(entry, json=dict(login, password=password)).status_code == 403
+    assert change("enable")["enabled"]
+    assert site.get(prefix + "/monitor", headers=viewer).status_code == 401
+    refreshed = auth(site.post(entry, json=dict(login, password=password)).json())
+    changed = change("reissue")
+    assert changed["pending"] and changed["username"] != name
+    assert site.get(prefix + "/history", headers=refreshed).status_code == 401
+    assert site.post(entry, json=dict(login, password=password)).status_code == 403
+    assert "password" not in site.get(viewers, headers=manager).text
+
+
+def test_expired_numeric_credentials_and_manager(site):
+    from app.routes.analytics import issue_number
+    async def prepare():
+        async with async_session() as db:
+            admin = await issue_number(db, manager=True)
+            expired = await issue_number(db)
+            expired.activate_by = utcnow() - timedelta(seconds=1)
+            await db.commit()
+            return admin.username, expired.username
+    name, expired = site.portal.call(prepare)
+    assert site.post("/api/analytics/login", json={"email":expired,"password":expired}).status_code == 403
+    manager = auth(site.post("/api/analytics/login", json={
+        "email": name, "password": name, "new_password": uuid4().hex
+    }).json())
+    viewers = "/api/analytics/viewers"
+    assert site.post(viewers, headers=manager).status_code == 201
+    assert site.get("/api/analytics/monitor", headers=manager).json()["role"] == "admin"
+    assert site.patch(viewers, headers=manager, json={"username":name, "action":"disable"}).status_code == 404
+    assert site.get("/api/sessions/", headers=manager).status_code == 403
 
 
 def test_activity_counts_and_privacy(site, monkeypatch):
@@ -121,13 +196,13 @@ def test_alerts_open_once_and_recover():
     monitor = Monitor()
     for i in range(20):
         monitor.observe(500 if i == 0 else 200, 25)
-    point = dict(time="a", db_ms=None, cpu=20, memory=50, disk=99, **monitor.traffic())
+    point = dict(time="a", db_ms=None, **monitor.traffic())
     monitor.evaluate(point)
     monitor.evaluate(dict(point, time="b"))
-    assert set(monitor.active) == {"db", "disk", "api_errors"}
-    monitor.evaluate(dict(point, time="c", db_ms=2, disk=40, error_pct=0))
+    assert set(monitor.active) == {"db", "api_errors"}
+    monitor.evaluate(dict(point, time="c", db_ms=2, error_pct=0))
     assert not monitor.active
-    assert len(monitor.incidents) == 3 and all(e["end"] == "c" for e in monitor.incidents)
+    assert len(monitor.incidents) == 2 and all(e["end"] == "c" for e in monitor.incidents)
 
 
 def test_ready_failure_and_watchdog(site, monkeypatch):

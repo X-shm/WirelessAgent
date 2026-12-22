@@ -16,6 +16,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.config import settings
 from app.models.base import Base, utcnow
 from app.models.user import User
+from app.services.monitoring import notify_dashboard
 
 
 class DailyUsage(Base):
@@ -55,6 +56,7 @@ async def heartbeat(db: AsyncSession, browser_id: str, user: User):
     ))
     await db.execute(delete(Presence).where(Presence.seen < now - timedelta(minutes=10)))
     await db.commit()
+    notify_dashboard()
 
 
 async def online(db: AsyncSession):
@@ -87,6 +89,7 @@ async def record(db: AsyncSession, kind: Literal["visit", "login", "register", "
         )
         await asyncio.wait_for(db.execute(stmt), timeout=2)
         await db.commit()
+        notify_dashboard()
         return True
     except Exception as exc:
         await db.rollback()

@@ -49,7 +49,8 @@ async def inspect_database(url, *, after=False):
             if after:
                 for query in ("SELECT mode FROM sessions", "SELECT tool_calls FROM messages",
                               "SELECT day, kind, actor, hits FROM daily_usage",
-                              "SELECT browser, account, seen FROM site_presence"):
+                              "SELECT browser, account, seen FROM site_presence",
+                              "SELECT username, enabled, revision, password_hash, manager, activate_by FROM monitor_accounts"):
                     await conn.execute(text(query + " WHERE 1=0"))
             target = [backend, url.host, url.port, url.database]
             if backend == "postgresql":
