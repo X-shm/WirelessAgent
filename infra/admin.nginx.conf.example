@@ -9,9 +9,13 @@ server {
     add_header Cache-Control "no-store" always;
     location = / { return 302 /assets/admin.html; }
     location ~ ^/assets/admin\.(html|js|css)$ { try_files $uri =404; }
-    location ~ ^/api/(analytics/(login|monitor)|health/ready)$ {
+    location ~ ^/api/(analytics/(login|monitor|monitor/live|history|summary|viewers)|health/ready)$ {
         proxy_set_header Host $host;
         proxy_set_header CF-Connecting-IP $remote_addr;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 60s;
         proxy_pass http://127.0.0.1:8000;
     }
     location / { return 404; }

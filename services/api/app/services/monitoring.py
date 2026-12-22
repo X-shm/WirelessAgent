@@ -4,20 +4,40 @@ from collections import deque
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
-import shutil
 from time import perf_counter
 
 from sqlalchemy import text
 
 from app.database import async_session
 
-try:
-    import psutil
-except ImportError:
-    psutil = None
-
-
 logger = logging.getLogger(__name__)
+_revision = Path(__file__).resolve().parents[1] / "REVISION"
+REVISION = _revision.read_text(encoding="ascii").strip() if _revision.is_file() else None
+_subscribers: set[asyncio.Event] = set()
+
+
+def notify_dashboard():
+    for event in _subscribers:
+        event.set()
+
+
+async def dashboard_ticks():
+    """Merge bursts and recheck permissions even if other workers handle all writes."""
+    event = asyncio.Event()
+    _subscribers.add(event)
+    try:
+        while True:
+            event.clear()
+            yield None
+            await asyncio.sleep(2)
+            try:
+                await asyncio.wait_for(event.wait(), timeout=8)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        _subscribers.discard(event)
+
+
 SAMPLE_SECONDS = 10
 WINDOW_SECONDS = 300
 RULES = {
@@ -25,10 +45,6 @@ RULES = {
     "db_slow": ("数据库查询较慢", "warning", "探测耗时 ≥ 500 ms"),
     "api_errors": ("接口错误率偏高", "critical", "最近 5 分钟至少 10 次请求，5xx 占比 ≥ 5%"),
     "api_slow": ("接口响应较慢", "warning", "最近 5 分钟至少 10 次请求，平均响应 ≥ 1 秒"),
-    "cpu": ("CPU 使用率偏高", "warning", "使用率 ≥ 90%"),
-    "memory": ("内存使用率偏高", "warning", "使用率 ≥ 90%"),
-    "disk": ("磁盘空间不足", "critical", "使用率 ≥ 90%"),
-    "sampler": ("资源采集不可用", "warning", "无法读取 CPU、内存或磁盘信息"),
 }
 
 
@@ -49,7 +65,6 @@ class Monitor:
         self.samples = deque(maxlen=60)
         self.incidents = deque(maxlen=100)
         self.active = {}
-        self.cpu_times = None
         self.started = perf_counter()
 
     def observe(self, status, milliseconds):
@@ -77,32 +92,6 @@ class Monitor:
             "latency_ms": round(sum(row[3] for row in self.requests) / n, 1) if n else None,
         }
 
-    def resources(self):
-        cpu = memory = disk = None
-        try:
-            usage = shutil.disk_usage(Path.cwd())
-            disk = round(100 * usage.used / usage.total, 1)
-            if psutil:
-                memory = psutil.virtual_memory().percent
-                times = psutil.cpu_times()._asdict()
-                total = sum(v for k, v in times.items() if k not in {"guest", "guest_nice"})
-                idle = times["idle"] + times.get("iowait", 0)
-            else:
-                # Linux deployments can still report resources without an extra wheel.
-                fields = Path("/proc/stat").read_text().splitlines()[0].split()
-                values = [int(value) for value in fields[1:9]]
-                total, idle = sum(values), sum(values[3:5])
-                info = {line.split(":")[0]: int(line.split()[1])
-                        for line in Path("/proc/meminfo").read_text().splitlines()}
-                memory = round(100 * (1 - info["MemAvailable"] / info["MemTotal"]), 1)
-            if self.cpu_times and total > self.cpu_times[0]:
-                cpu = round(100 * (1 - (idle - self.cpu_times[1]) / (total - self.cpu_times[0])), 1)
-                cpu = min(100, max(0, cpu))
-            self.cpu_times = (total, idle)
-        except (OSError, ValueError, IndexError, KeyError, ZeroDivisionError):
-            pass
-        return {"cpu": cpu, "memory": memory, "disk": disk}
-
     def evaluate(self, point):
         db_ms = point["db_ms"]
         failed = {
@@ -110,11 +99,7 @@ class Monitor:
             "db_slow": db_ms is not None and db_ms >= 500,
             "api_errors": point["requests"] >= 10 and point["error_pct"] >= 5,
             "api_slow": point["requests"] >= 10 and point["latency_ms"] >= 1000,
-            "sampler": point["memory"] is None or point["disk"] is None or (
-                point["cpu"] is None and len(self.samples) > 1),
         }
-        for key in ("cpu", "memory", "disk"):
-            failed[key] = point[key] is not None and point[key] >= 90
         for code, (title, level, reason) in RULES.items():
             if failed[code] and code not in self.active:
                 event = dict(code=code, title=title, level=level, reason=reason,
@@ -132,10 +117,10 @@ class Monitor:
             db_ms = await asyncio.wait_for(probe_database(), timeout=3)
         except Exception:
             db_ms = None
-        resources = await asyncio.to_thread(self.resources)
-        point = {"time": utc_stamp(), "db_ms": db_ms, **resources, **self.traffic()}
+        point = {"time": utc_stamp(), "db_ms": db_ms, **self.traffic()}
         self.samples.append(point)
         self.evaluate(point)
+        notify_dashboard()
 
     async def run(self):
         while True:
@@ -148,7 +133,7 @@ class Monitor:
 
     def report(self):
         return {
-            "now": utc_stamp(), "uptime": int(perf_counter() - self.started),
+            "revision": REVISION, "now": utc_stamp(), "uptime": int(perf_counter() - self.started),
             "samples": list(self.samples),
             "incidents": list(self.active.values()) + list(self.incidents),
             "rules": [{"code": k, "title": t, "level": level, "reason": r}
