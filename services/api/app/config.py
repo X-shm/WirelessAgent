@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     # 无线工具（5G NR CLI）；可用环境变量 WIRELESS_TOOLS_DIR 覆盖
     wireless_tools_dir: str = _find_wireless_tools(Path(__file__).resolve())
     wireless_tool_timeout: float = 30
+
+    # 外部数据服务集成工具（可选；留空时对应工具返回「未配置」提示）
+    supabase_url: str = ""
+    supabase_key: SecretStr = SecretStr("")
+    redis_url: SecretStr = SecretStr("")
     # 编排层运行期数据目录（大结果落盘、CSV 输出）；位于 .runtime/ 下，不入库
     agent_data_dir: str = str(Path(__file__).resolve().parent.parent / ".runtime" / "agent-data")
 
