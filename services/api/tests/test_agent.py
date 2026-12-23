@@ -57,6 +57,15 @@ def test_skill_match_zero_param_request():
     assert skill_library.match("你好呀") == []
 
 
+def test_link_simulation_template_asks_user_for_params():
+    from app.agent.skills import skill_library
+
+    body = skill_library.get("nr-link-simulation").body
+    assert "请用户填写参数" in body
+    assert "不要自行套用默认值" in body
+    assert "以上为默认参数" not in body
+
+
 def test_prompt_forbids_native_function_calling():
     sp = _build_system_prompt(build_default_registry(), "", injected_skills="## 技能：x\n步骤")
     assert "不具备任何「函数调用" in sp
@@ -257,9 +266,9 @@ def test_run_agent_system_prompt_has_skills(monkeypatch):
     assert "可用技能" in seen["sp"]
     assert "wireless-problem-solving" in seen["sp"]
     assert "use_skill" in seen["sp"]
-    # 零参数实验应自动加载模板、不反问
-    assert "没有给出具体参数" in seen["sp"]
-    assert "不要反问" in seen["sp"]
+    # 缺参数时先询问用户填写，不自行套用默认参数
+    assert "先向用户询问需要填写的参数" in seen["sp"]
+    assert "不要自行套用默认参数" in seen["sp"]
 
 
 def test_run_agent_model_fallback(monkeypatch):
