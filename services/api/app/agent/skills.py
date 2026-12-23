@@ -21,6 +21,10 @@ SKILL_TRIGGERS: dict[str, tuple[str, ...]] = {
     "nr-tbs-mcs": ("tbs", "mcs", "传输块大小"),
     "wireless-link-experiment": ("链路评估", "链路容量", "链路诊断", "链路优化", "容量评估"),
     "wireless-problem-solving": ("习题", "做题", "解题"),
+    "code-workflow-atlas": (
+        "code-workflow-atlas", "code workflow atlas", "工作流图", "代码流程图",
+        "代码解析", "项目拆解", "代码讲解", "架构讲解", "代码注释",
+    ),
 }
 
 
