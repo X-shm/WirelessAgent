@@ -222,6 +222,31 @@ def _error_text(error: Exception) -> str:
     return f"服务异常：{str(error)}"
 
 
+CHAT_MODE_PROMPT = (
+    "当前处于 Chat Mode（对话模式）。\n"
+    "定位：用于理解、讨论和探索，以文字、公式和思路为主。\n"
+    "行为规范：\n"
+    "- 重点帮助用户理解概念、讨论方案、梳理思路、推导和解释公式；\n"
+    "- 只做解答与讨论：不调用工具，不操作文件，不运行仿真，不产出代码/日志/报告等交付物；\n"
+    "- 如果用户需要实际执行（操作文件、运行仿真测试、生成代码或报告），"
+    "请说明这需要切换到 Work Mode（工作模式）。"
+)
+
+WORK_MODE_PROMPT = (
+    "当前处于 Work Mode（工作模式）。\n"
+    "定位：用于实现、执行和交付。\n"
+    "行为规范：\n"
+    "- 目标是交付可用的结果：可操作文件、运行仿真测试，产出代码、日志和报告；\n"
+    "- 优先调用可用工具获取真实结果（不确定参数先查询再执行），基于工具返回作答，不编造数值；\n"
+    "- 回答需包含：做了什么、关键结果/产物、验证情况；"
+    "产物用 save_artifact 保存为文件，并告诉用户在文件列表中下载。"
+)
+
+
+def _mode_prompt(mode: str) -> str:
+    return WORK_MODE_PROMPT if mode == "work" else CHAT_MODE_PROMPT
+
+
 @router.post("/stream")
 @limiter.limit("1/second")
 async def chat_stream(req: ChatRequest, request: Request, db: AsyncSession = Depends(get_db)):
@@ -258,11 +283,7 @@ async def chat_stream(req: ChatRequest, request: Request, db: AsyncSession = Dep
         for message in history[-(recent_rounds * 2):]
     ]
 
-    mode_prompt = (
-        "当前处于工作模式。请根据用户的工程任务、上传资料和已有工具能力给出可执行、严谨的结果。"
-        if req.mode == "work"
-        else "当前处于交谈模式。请用清晰、自然的方式回答、讲解和讨论。"
-    )
+    mode_prompt = _mode_prompt(req.mode)
     tool_prompt = ""
     if req.mode == "work" and req.tool == "homework":
         tool_prompt = "\n\n已启用习题解答。请先识别题目条件，再分步骤推导，最后给出结论并检查结果。"
