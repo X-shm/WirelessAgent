@@ -1545,6 +1545,7 @@
     const live = appendMessage(cfg.messages, { role: 'assistant', content: '正在思考…', time: null }, { statusText: '思考中', thinking: true });
     const startedAt = performance.now();
     let answer = '';
+    let pendingForm = null;
     let finished = false;
     const seconds = () => ((performance.now() - startedAt) / 1000).toFixed(1);
     const setStatus = label => { live.status.innerHTML = escapeHtml(label) + ' · <span class="elapsed">' + seconds() + 's</span>'; };
@@ -1633,6 +1634,9 @@
               const phase = item.tool.phase === 'start' ? '正在执行工具：' : '工具完成：';
               setStatus(phase + (item.tool.name || ''));
             }
+            if (item.param_form) {
+              pendingForm = item.param_form;
+            }
             if (item.token) {
               answer += item.token;
               live.bubble.classList.remove('thinking');
@@ -1694,6 +1698,13 @@
       let { citations, protocolDone } = await consumeStream(res);
       clearAction();
       const applyFinalState = (finalCitations, finalDone) => {
+        if (pendingForm) {
+          live.bubble.classList.remove('thinking');
+          live.body.innerHTML = renderText('请填写参数后开始实验：');
+          finish('等待填写参数');
+          openParamForm(mode, pendingForm);
+          return;
+        }
         if (finalDone && finalDone.status !== 'complete') {
           live.bubble.classList.remove('thinking');
           const notice = '⚠️ ' + protocolErrorText(finalDone);
@@ -1772,6 +1783,91 @@
       cfg.send.disabled = false;
       cfg.input.focus();
     }
+  }
+  function openParamForm(mode, form) {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop open';
+    const modal = document.createElement('div');
+    modal.className = 'modal';
+    const head = document.createElement('div');
+    head.className = 'modal-head';
+    head.innerHTML = '<div><div class="settings-title">' + escapeHtml(form.title || '填写参数') + '</div>'
+      + '<p>' + escapeHtml(form.hint || '') + '</p></div>';
+    const close = document.createElement('button');
+    close.className = 'close-btn';
+    close.textContent = '×';
+    head.appendChild(close);
+    const formEl = document.createElement('form');
+    formEl.className = 'modal-grid';
+    (form.fields || []).forEach(field => {
+      const wrap = document.createElement('div');
+      wrap.className = 'field';
+      const label = document.createElement('label');
+      label.textContent = (field.label || field.name) + (field.required ? '' : '（可选）');
+      wrap.appendChild(label);
+      let input;
+      if (field.type === 'select') {
+        input = document.createElement('select');
+        (field.options || []).forEach(opt => {
+          const option = document.createElement('option');
+          option.value = opt;
+          option.textContent = opt;
+          if (field.default === opt) option.selected = true;
+          input.appendChild(option);
+        });
+      } else {
+        input = document.createElement('input');
+        input.type = field.type === 'integer' || field.type === 'number' ? 'number' : 'text';
+        if (field.type === 'integer') input.step = '1';
+        if (field.type === 'number') input.step = 'any';
+        if (field.placeholder) input.placeholder = field.placeholder;
+        if (field.default !== undefined && field.default !== null) input.value = String(field.default);
+      }
+      input.name = field.name;
+      input.required = !!field.required;
+      wrap.appendChild(input);
+      formEl.appendChild(wrap);
+    });
+    const actions = document.createElement('div');
+    actions.className = 'modal-actions';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'text-btn';
+    cancel.textContent = '取消';
+    const submit = document.createElement('button');
+    submit.type = 'submit';
+    submit.className = 'primary-btn';
+    submit.textContent = '开始运行';
+    actions.appendChild(cancel);
+    actions.appendChild(submit);
+    formEl.appendChild(actions);
+    modal.appendChild(head);
+    modal.appendChild(formEl);
+    backdrop.appendChild(modal);
+    document.body.appendChild(backdrop);
+    const closeModal = () => backdrop.remove();
+    close.addEventListener('click', closeModal);
+    cancel.addEventListener('click', closeModal);
+    backdrop.addEventListener('click', event => { if (event.target === backdrop) closeModal(); });
+    formEl.addEventListener('submit', event => {
+      event.preventDefault();
+      const parts = [];
+      (form.fields || []).forEach(field => {
+        const el = formEl.querySelector('[name="' + field.name + '"]');
+        if (!el) return;
+        const value = String(el.value || '').trim();
+        if (!value) return;
+        parts.push((field.label || field.name) + '：' + value);
+      });
+      if (!parts.length) return;
+      const message = (form.submit_prefix || '') + parts.join('；');
+      closeModal();
+      const cfg = modes[mode];
+      if (cfg && cfg.input) {
+        cfg.input.value = message;
+        sendMessage(mode);
+      }
+    });
   }
   $$('[data-nav]').forEach(el => el.addEventListener('click', event => {
     event.preventDefault();

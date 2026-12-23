@@ -25,6 +25,7 @@ from app.services.openclaw_client import openclaw
 from app.services.protocol_run import stop_protocol_worker, stream_protocol_request
 from app.services.protocol_run_store import read_run, request_cancel
 from app.agent.orchestrator import run_agent_stream
+from app.agent.param_forms import detect_missing_param_form
 from app.config import settings
 from app.services.site_usage import record_activity
 from app.limiter import limiter
@@ -246,6 +247,16 @@ async def chat_stream(req: ChatRequest, request: Request, db: AsyncSession = Dep
     db.add(user_msg)
     await db.commit()
     await record_activity("work" if req.mode == "work" else "chat")
+
+    # 工作模式：实验/仿真类请求缺参数时，下发结构化参数表单，前端弹出填写界面
+    if req.mode == "work" and req.tool not in {"search", "homework"}:
+        param_form = detect_missing_param_form(message_text)
+        if param_form:
+            async def generate_param_form():
+                yield f"data: {json.dumps({'param_form': param_form}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps({'done': True, 'message_id': ''})}\n\n"
+
+            return StreamingResponse(generate_param_form(), media_type="text/event-stream")
 
     # 取短期历史（含刚保存的用户消息）
     result = await db.execute(
