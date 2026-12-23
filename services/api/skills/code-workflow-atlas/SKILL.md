@@ -17,6 +17,33 @@ Create a self-contained HTML explanation grounded in the user's code. Start with
 - manifest 必须包含：`version: 1`、`title`、`baseline`、`phases`（每阶段最多 3 个节点）、`nodes`（每个节点必须有 `sourceIds` 或 `evidenceStatus: "inferred"`）、`edges`、`sources`。
 - 工具成功后返回 `file_id` 与下载链接；告诉用户可在文件列表中下载并打开这个 HTML。
 
+最小合法 manifest 示例：
+
+```json
+{
+  "version": 1,
+  "title": "输入到输出流程",
+  "baseline": "用户上传的代码",
+  "phases": [
+    {"id": "p1", "label": "读入", "nodes": ["n1"]},
+    {"id": "p2", "label": "处理", "nodes": ["n2"]},
+    {"id": "p3", "label": "输出", "nodes": ["n3"]}
+  ],
+  "nodes": [
+    {"id": "n1", "title": "读取输入", "kind": "program", "summary": "用途",
+     "inputs": ["请求"], "outputs": ["校验后的数据"],
+     "steps": [{"title": "校验", "detail": "做法"}], "sourceIds": ["s1"]},
+    {"id": "n2", "title": "处理", "kind": "program", "summary": "用途", "sourceIds": ["s1"]},
+    {"id": "n3", "title": "返回结果", "kind": "program", "summary": "用途", "sourceIds": ["s1"]}
+  ],
+  "edges": [{"from": "n1", "to": "n2"}, {"from": "n2", "to": "n3"}],
+  "sources": [
+    {"id": "s1", "text": "源码原文摘录", "start": 1,
+     "annotations": [{"line": 1, "text": "注释"}]}
+  ]
+}
+```
+
 ## Trace before drawing
 
 - Locate the actual entry point, orchestration, stage implementations, and output boundary. Read repository instructions. Follow relevant calls rather than copying the whole repository.
